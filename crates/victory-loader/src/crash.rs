@@ -582,6 +582,22 @@ fn instruction_bytes(at: usize) -> Option<String> {
     Some(hex.join(" "))
 }
 
+/// Copies `out.len()` bytes from `address` of this process, or says it
+/// could not: the kernel checks the source, so an unmapped page is a failed
+/// read and not a second fault inside the report. (Upstream checks the
+/// range with its `readable` first; ReadProcessMemory refuses it either way.)
+fn read_memory(address: u64, out: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut read = 0;
+    // SAFETY: the output is an exclusive writable buffer of the stated
+    // size; ReadProcessMemory validates the source in the current process.
+    unsafe {
+        ReadProcessMemory(GetCurrentProcess(), address as *const _, out.as_mut_ptr().cast(), out.len(), &mut read) != 0
+            && read == out.len()
+    }
+}
+
 /// Label any instruction bytes available for this exception.
 fn faulting_instruction_label(code: NTSTATUS) -> Option<&'static str> {
     match code {
