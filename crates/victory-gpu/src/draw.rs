@@ -1465,6 +1465,12 @@ impl State {
         // The debugger's live view: this pipeline's calls and what binding it costs.
         #[cfg(feature = "diagnostics")]
         let _live = crate::debugger::live::bind(&p.name, compute, p.root.as_raw() as usize, p.pso.as_raw() as usize);
+        // Depth planes this list wrote through their twins, given to the
+        // planes before anything reads or tests them (a pass of ours): the
+        // title's state is set again after it, and bound below.
+        if list.twin_planes_now() {
+            self.replay(list);
+        }
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);

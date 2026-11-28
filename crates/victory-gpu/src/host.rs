@@ -6929,10 +6929,11 @@ impl HostList {
         if was != (u.needs, u.behind, u.writing) || copy || colour {
             self.changed_resource(resource);
         }
-        // shortcut: the depth plane's twin is not drawn into the plane
-        // here: the pass sets a pipeline and a target of ours, which a list
-        // still recording the title's commands cannot take. This use sees
-        // the plane as it was; the pass runs when the list closes
+        // The depth plane's twin is not drawn into the plane here: the pass
+        // sets a pipeline and a target of ours. Draws and dispatches have had
+        // it drawn already, with the title's state set again
+        // (`twin_planes_now`, before they bind); a copy of the depth texture
+        // sees the plane as it was and the pass runs when the list closes
         // (`twins_to_depth`). Counted.
         if copy && !colour && twin.plane.is_some() {
             u.late = true;
@@ -6951,11 +6952,61 @@ impl HostList {
         true
     }
 
+    /// A draw or dispatch about to be bound: the depth textures with a depth
+    /// plane whose twins this list wrote since the plane was last given them
+    /// get them now (the stencil plane's copy, then the depth plane's pass),
+    /// not when the list closes. True if a pass was recorded: it leaves a
+    /// pipeline, root signature, heaps, target, viewport, scissor and topology
+    /// of ours set, so the caller sets the title's again (`State::replay`).
+    ///
+    /// The title's tiled lighting writes each pixel's material class into the
+    /// depth plane (compute f0c91b4d2578f5bf); in the same list compute
+    /// bad01f53f53248e5 reads the plane to sort the screen's tiles by class,
+    /// and a later list draws each class with the depth test "equal" from
+    /// those tiles. Left to the list's close, the sorting read the classes of
+    /// the frame before: whole trees and plants came and went from frame to
+    /// frame (28/11, diag captures 9643-10062, the draws of vertex
+    /// 25ebc92075b62822; "used before the pass" in the frame line).
+    /// `VICTORY_PLANE_NOW=0`: as before.
+    pub(crate) fn twin_planes_now(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_NOW").is_none_or(|v| v != "0")) {
+            return false;
+        }
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        if twins.is_empty() {
+            return false;
+        }
+        let due: Vec<_> = twins
+            .values_mut()
+            .filter(|u| u.twin.plane.is_some() && (u.behind[0] == Some(true) || u.late))
+            .map(|u| {
+                let copy = u.behind[0] == Some(true);
+                u.behind[0] = Some(false);
+                u.late = false;
+                (u.depth.clone(), u.twin.clone(), copy)
+            })
+            .collect();
+        drop(twins);
+        if due.is_empty() {
+            return false;
+        }
+        self.changed_something();
+        for (depth, twin, copy) in &due {
+            if *copy {
+                self.twin_copy(depth, twin, false);
+            }
+            self.pass_plane(depth, twin);
+            crate::resource::PLANES_NOW.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    }
+
     /// Records the pass that draws the twin of the depth plane of `depth`
     /// into the plane, if `twin` has one, with the moves to the states the
-    /// pass needs; the twin is left in the unordered access state. Only
-    /// for a list that records nothing of the title's afterwards
-    /// (`record_plane_pass`).
+    /// pass needs; the twin is left in the unordered access state. The pass
+    /// sets a pipeline and a target of its own: in the middle of a list only
+    /// with the title's state set again afterwards ([`Self::twin_plane_now`]).
     fn pass_plane(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
@@ -9493,13 +9544,14 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
                 refused = format!(
-                    "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass",
+                    "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass, {} given just before a draw (VICTORY_PLANE_NOW)",
                     crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
                     crate::shadow::OWN_MADE.load(Ordering::Relaxed),
                     crate::resource::TWINS[0].load(Ordering::Relaxed),
                     crate::resource::TWINS[1].load(Ordering::Relaxed),
                     crate::resource::PLANES[1].load(Ordering::Relaxed),
-                    crate::resource::PLANES[2].load(Ordering::Relaxed)
+                    crate::resource::PLANES[2].load(Ordering::Relaxed),
+                    crate::resource::PLANES_NOW.load(Ordering::Relaxed)
                 ),
                 making = crate::pipeline::making(),
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),

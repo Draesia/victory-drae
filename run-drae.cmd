@@ -204,11 +204,18 @@ if /i "%~1"=="diag"        set "A_DIAG=1"
 if /i "%~1"=="wide"        set "VICTORY_INDIRECT_WIDE=force"
 if /i "%~1"=="trace"       set "A_TRACE=1"
 if /i "%~1"=="novol"       set "A_NOVOL=1"
+if /i "%~1"=="cardall"     set "A_CARDALL=1"
+if /i "%~1"=="fetchcheck"  set "A_FETCHCHECK=1"
+if /i "%~1"=="relaycopy0"  set "A_RELAYCOPY0=1"
+if /i "%~1"=="window0"     set "A_WINDOW0=1"
 for %%N in (1 2 3 4 5 6 8) do if /i "%~1"=="pool%%N" set "VICTORY_WIDE_THREADS=%%N"
 shift
 goto args
 :argsdone
 if defined A_BATCH1 set "VICTORY_INDIRECT_BATCH=1"
+rem "window0": VICTORY_INDIRECT_WINDOW=0, each indirect record clamped as it is reached instead of
+rem windows that guess the next records (draw.rs windows()). A/B for the foliage flicker (28/11).
+if defined A_WINDOW0 set "VICTORY_INDIRECT_WINDOW=0"
 
 rem --- the faster ways, unless "safe"
 if defined A_SAFE (
@@ -283,6 +290,14 @@ if not defined A_LOWRAM (
   set "VICTORY_CARD_ALL=1"
   set "VICTORY_FETCH_CHECK=1"
 )
+rem A/B switches for the foliage flicker (28/11). "lowram cardall" puts back only VICTORY_CARD_ALL,
+rem "lowram fetchcheck" only VICTORY_FETCH_CHECK. "relaycopy0": VICTORY_RELAY_COPY=0, fetches back
+rem in order on the drawing queue instead of on the copy queue beside later submissions (where a
+rem fetch can catch a piece half written: host	orn.rs). None of them, nor lowram, bar, batch1,
+rem window0, safe or VICTORY_LATE_WAIT=1, stopped the flicker: it moves with timing, not with them.
+if defined A_CARDALL set "VICTORY_CARD_ALL=1"
+if defined A_FETCHCHECK set "VICTORY_FETCH_CHECK=1"
+if defined A_RELAYCOPY0 set "VICTORY_RELAY_COPY=0"
 
 rem play-highram.ps1 MEANS to set VICTORY_THIN=0: its comment says that with THIN=1 on
 rem NVIDIA's capped descriptor pool about 500 tables a frame were refused and about 300
@@ -326,6 +341,10 @@ if defined A_TRACE if not defined VICTORY_SHADER_TRACE set "VICTORY_SHADER_TRACE
 if defined A_TRACE set "TAG=%TAG%-trace"
 if defined A_NOVOL set "VICTORY_SKIP_PIPELINES=5dc3b25986622949,6f225b641c5b0708,a10179ab7eda0dc3"
 if defined A_NOVOL set "TAG=%TAG%-novol"
+if defined A_CARDALL set "TAG=%TAG%-cardall"
+if defined A_FETCHCHECK set "TAG=%TAG%-fetchcheck"
+if defined A_RELAYCOPY0 set "TAG=%TAG%-relaycopy0"
+if defined A_WINDOW0 set "TAG=%TAG%-window0"
 if defined VICTORY_INDIRECT_WIDE set "TAG=%TAG%-wide"
 if defined VICTORY_WIDE_THREADS set "TAG=%TAG%-pool%VICTORY_WIDE_THREADS%"
 if defined VICTORY_QUICK_FIND_SLOTS set "TAG=%TAG%-slots%VICTORY_QUICK_FIND_SLOTS%"
