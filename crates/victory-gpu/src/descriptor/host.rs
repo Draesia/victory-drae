@@ -779,11 +779,58 @@ pub(crate) fn page_written(at: usize, len: usize) {
         last.1 = end;
         return;
     }
+    if keep_changes() {
+        PAGE_WRITES[1].fetch_add(remember_texture_change(&mut ranges, start, end) as u64, Relaxed);
+        return;
+    }
     if ranges.len() >= MOST {
         PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
         ranges.clear();
     }
     ranges.push((start, end));
+}
+
+/// `VICTORY_KEEP_TEXTURE_CHANGES=1` (off; TaynanGT/Vice-Tay 53a1f1628, after
+/// edsuuu/VI-BR-PORT 87dc3075 and fxceless/victory-fork #896): a full queue
+/// of [`page_written`] or [`remapped`] ranges is joined, and if still more
+/// than half full its neighbours paired, so no change is lost; the drop
+/// counters then count compacted entries. Off: a full queue is cleared, as
+/// before.
+fn keep_changes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_TEXTURE_CHANGES").is_some_and(|v| v == "1"))
+}
+
+/// The bound of the queues [`remember_texture_change`] keeps.
+const MAX_PENDING_TEXTURE_CHANGES: usize = 1 << 15;
+
+/// Queues a changed range (a full queue compacted, nothing lost) and
+/// returns the number of entries compacted.
+fn remember_texture_change(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) -> usize {
+    if let Some(last) = ranges.last_mut()
+        && last.1 == start
+    {
+        last.1 = end;
+        return 0;
+    }
+    let mut compacted = 0;
+    if ranges.len() >= MAX_PENDING_TEXTURE_CHANGES {
+        compacted = ranges.len();
+        join(ranges);
+        if ranges.len() > MAX_PENDING_TEXTURE_CHANGES / 2 {
+            // Cover pairs of neighbouring ranges so the next texture pass
+            // can still find every change without growing the queue.
+            let pairs = ranges.len().div_ceil(2);
+            for pair in 0..pairs {
+                let first = 2 * pair;
+                let last = (first + 1).min(ranges.len() - 1);
+                ranges[pair] = (ranges[first].0, ranges[last].1);
+            }
+            ranges.truncate(pairs);
+        }
+    }
+    ranges.push((start, end));
+    compacted
 }
 
 /// Title memory the runtime mapped, unmapped or is about to write since a
@@ -835,6 +882,10 @@ pub(crate) fn remapped(at: usize, len: usize) {
     }
     let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
     STALE[1].fetch_add(1, Relaxed);
+    if keep_changes() {
+        STALE[2].fetch_add(remember_texture_change(&mut ranges, start, end) as u64, Relaxed);
+        return;
+    }
     // Pages are mapped one after the other.
     if let Some(last) = ranges.last_mut()
         && last.1 == start
@@ -6029,6 +6080,24 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         spans.forget(4);
         spans.forget(7);
         assert!(spans.by_start.is_empty() && spans.by_slot.is_empty());
+    }
+
+    #[test]
+    fn pending_texture_changes_survive_a_full_queue() {
+        let count = MAX_PENDING_TEXTURE_CHANGES as u64 + 3;
+        let mut pending = Vec::new();
+        let mut compacted = 0;
+        for i in (0..count).rev() {
+            compacted += remember_texture_change(&mut pending, i * 4, i * 4 + 1);
+        }
+        assert_eq!(compacted, MAX_PENDING_TEXTURE_CHANGES);
+        assert!(pending.len() <= MAX_PENDING_TEXTURE_CHANGES / 2 + 3);
+        join(&mut pending);
+        for i in 0..count {
+            let start = i * 4;
+            let at = pending.partition_point(|&(lo, _)| lo <= start);
+            assert!(at > 0 && pending[at - 1].1 > start, "the change at {start} was lost");
+        }
     }
 
     /// Memory the runtime maps under a slot's texture makes the slot due
