@@ -123,9 +123,21 @@ rem built-in form against the CURRENT directory, not this file's (measured: the 
 rem then named victory-corgi\profile-corgi.ps1), so every later path uses this variable.
 if defined CORGI_HERE (set "HERE=%CORGI_HERE%") else set "HERE=%~dp0"
 
-rem --- paths. victory.toml in the repo also sets these; kept here so the window is self-contained.
-set "VICTORY_GAME_DIR=C:\Users\drae\Desktop\GTAVI\GTA6.Xbox.v1.0.2.1-CYBERLEEK"
-set "VICTORY_CACHE_DIR=C:\Users\drae\AppData\Local\VIctory\cache-corgi"
+rem --- paths, from victory.toml beside this file ([paths] game_dir and cache_dir), the file
+rem victory.exe reads too (victory.example.toml shows it). They win over the same variables set
+rem in the window, as the paths written here once did.
+set "TOML_GAME="
+set "TOML_CACHE="
+if exist "%HERE%victory.toml" for /f "usebackq eol=# tokens=1,* delims== " %%A in ("%HERE%victory.toml") do (
+  if /i "%%A"=="game_dir" set "TOML_GAME=%%~B"
+  if /i "%%A"=="cache_dir" set "TOML_CACHE=%%~B"
+)
+if defined TOML_GAME set "VICTORY_GAME_DIR=%TOML_GAME:'=%"
+if defined TOML_CACHE set "VICTORY_CACHE_DIR=%TOML_CACHE:'=%"
+if not defined VICTORY_GAME_DIR (
+  echo No game folder: set [paths] game_dir in %HERE%victory.toml ^(copy victory.example.toml^) 1>&2
+  exit /b 2
+)
 if not defined VICTORY_LOG set "VICTORY_LOG=info"
 rem Records every pipeline the title creates, so warm-corgi-pipelines.cmd can pre-build them for
 rem the driver afterwards. Not part of the shader cache key.
@@ -208,6 +220,7 @@ if /i "%~1"=="cardall"     set "A_CARDALL=1"
 if /i "%~1"=="fetchcheck"  set "A_FETCHCHECK=1"
 if /i "%~1"=="relaycopy0"  set "A_RELAYCOPY0=1"
 if /i "%~1"=="window0"     set "A_WINDOW0=1"
+if /i "%~1"=="planenow"    set "A_PLANENOW=1"
 for %%N in (1 2 3 4 5 6 8) do if /i "%~1"=="pool%%N" set "VICTORY_WIDE_THREADS=%%N"
 shift
 goto args
@@ -216,6 +229,11 @@ if defined A_BATCH1 set "VICTORY_INDIRECT_BATCH=1"
 rem "window0": VICTORY_INDIRECT_WINDOW=0, each indirect record clamped as it is reached instead of
 rem windows that guess the next records (draw.rs windows()). A/B for the foliage flicker (28/11).
 if defined A_WINDOW0 set "VICTORY_INDIRECT_WINDOW=0"
+rem "planenow": VICTORY_PLANE_NOW=1, a depth plane written through its colour twin is given to the
+rem plane before the next draw or dispatch, not only when the list closes (host.rs twin_planes_now):
+rem the title's tile classes then read this frame's classes, not the last. No fps cost measured
+rem (28/11); it did not stop the foliage flicker.
+if defined A_PLANENOW set "VICTORY_PLANE_NOW=1"
 
 rem --- the faster ways, unless "safe"
 if defined A_SAFE (
@@ -345,6 +363,7 @@ if defined A_CARDALL set "TAG=%TAG%-cardall"
 if defined A_FETCHCHECK set "TAG=%TAG%-fetchcheck"
 if defined A_RELAYCOPY0 set "TAG=%TAG%-relaycopy0"
 if defined A_WINDOW0 set "TAG=%TAG%-window0"
+if defined A_PLANENOW set "TAG=%TAG%-planenow"
 if defined VICTORY_INDIRECT_WIDE set "TAG=%TAG%-wide"
 if defined VICTORY_WIDE_THREADS set "TAG=%TAG%-pool%VICTORY_WIDE_THREADS%"
 if defined VICTORY_QUICK_FIND_SLOTS set "TAG=%TAG%-slots%VICTORY_QUICK_FIND_SLOTS%"
@@ -366,7 +385,6 @@ goto logname
 :lognamefree
 > "%HERE%logs\latest.txt" echo %LOG%.err.log
 
-cd /d "%HERE%victory-corgi"
 rem "diag": the diagnostics build (own shader cache: warm-corgi.cmd diag ...) with the in-game
 rem debugger on, its folder Emu\debugger\<log name>. F9 records the next frame and the pixel
 rem under the mouse (pixel history: every draw/dispatch that changed it); F10 overlay; F11 as F9

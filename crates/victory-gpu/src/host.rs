@@ -6930,11 +6930,12 @@ impl HostList {
             self.changed_resource(resource);
         }
         // The depth plane's twin is not drawn into the plane here: the pass
-        // sets a pipeline and a target of ours. Draws and dispatches have had
-        // it drawn already, with the title's state set again
-        // (`twin_planes_now`, before they bind); a copy of the depth texture
-        // sees the plane as it was and the pass runs when the list closes
-        // (`twins_to_depth`). Counted.
+        // sets a pipeline and a target of ours. With `VICTORY_PLANE_NOW=1`
+        // draws and dispatches have had it drawn already, with the title's
+        // state set again (`twin_planes_now`, before they bind); otherwise,
+        // and for a copy of the depth texture, this use sees the plane as it
+        // was and the pass runs when the list closes (`twins_to_depth`).
+        // Counted.
         if copy && !colour && twin.plane.is_some() {
             u.late = true;
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
@@ -6967,10 +6968,11 @@ impl HostList {
     /// the frame before: whole trees and plants came and went from frame to
     /// frame (28/11, diag captures 9643-10062, the draws of vertex
     /// 25ebc92075b62822; "used before the pass" in the frame line).
-    /// `VICTORY_PLANE_NOW=0`: as before.
+    /// `VICTORY_PLANE_NOW=1`; off by default (the pass at the list's close
+    /// only, as before).
     pub(crate) fn twin_planes_now(&self) -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_NOW").is_none_or(|v| v != "0")) {
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_NOW").is_some_and(|v| v == "1")) {
             return false;
         }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());

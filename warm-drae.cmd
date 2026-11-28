@@ -11,8 +11,21 @@ rem of the shader cache key, and entries warmed under different ones are never f
 rem Re-run after updating corgi (the cache is keyed on the translator's source). The diag build has a
 rem SEPARATE cache: warm that with target\diag\victory.exe shaders.
 setlocal EnableExtensions
-set "VICTORY_GAME_DIR=C:\Users\drae\Desktop\GTAVI\GTA6.Xbox.v1.0.2.1-CYBERLEEK"
-set "VICTORY_CACHE_DIR=C:\Users\drae\AppData\Local\VIctory\cache-corgi"
+rem --- paths, from victory.toml beside this file ([paths] game_dir and cache_dir), the file
+rem victory.exe reads too (victory.example.toml shows it). They win over the same variables set
+rem in the window, as the paths written here once did.
+set "TOML_GAME="
+set "TOML_CACHE="
+if exist "%~dp0victory.toml" for /f "usebackq eol=# tokens=1,* delims== " %%A in ("%~dp0victory.toml") do (
+  if /i "%%A"=="game_dir" set "TOML_GAME=%%~B"
+  if /i "%%A"=="cache_dir" set "TOML_CACHE=%%~B"
+)
+if defined TOML_GAME set "VICTORY_GAME_DIR=%TOML_GAME:'=%"
+if defined TOML_CACHE set "VICTORY_CACHE_DIR=%TOML_CACHE:'=%"
+if not defined VICTORY_GAME_DIR (
+  echo No game folder: set [paths] game_dir in %~dp0victory.toml ^(copy victory.example.toml^) 1>&2
+  exit /b 2
+)
 set "VICTORY_TEXTURE_NO_WAIT=1"
 set "VICTORY_RELAY=2"
 set "VICTORY_WIDE_BACK=1"
