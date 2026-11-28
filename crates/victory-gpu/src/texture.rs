@@ -880,7 +880,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     const COPY_DEST: u32 = 0x400;
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
-    if crate::pool::on() && !staging.uploaded.load(Relaxed) {
+    // (`VICTORY_POOL_TIGHT=1`: only to a texture that lies in a block.)
+    if crate::pool::on()
+        && !staging.uploaded.load(Relaxed)
+        && (!crate::pool::tight() || crate::pool::is_pooled(texture))
+    {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
