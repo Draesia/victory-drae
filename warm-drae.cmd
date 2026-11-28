@@ -50,15 +50,21 @@ set "VICTORY_DYNAMIC_SLOTS=524288"
 set "VICTORY_OWN_UPSCALER=1"
 rem "warm-corgi.cmd rt" warms for "run-corgi.cmd rt" / "rt-open": those two switches are in the
 rem shader cache key, so the rt runs need entries of their own.
-rem Arguments, any order: rt, pairs-all, diag (as in run-corgi.cmd).
+rem Arguments, any order: rt, pairs-all, diag, rootconst, sectionspast, vpshader (as in run-drae.cmd).
 set "W_RT="
 set "W_PAIRSALL="
 set "W_DIAG="
+set "W_ROOTCONST="
+set "W_SECTIONSPAST="
 :wargs
 if "%~1"=="" goto wargsdone
 if /i "%~1"=="rt" set "W_RT=1"
 if /i "%~1"=="pairs-all" set "W_PAIRSALL=1"
 if /i "%~1"=="diag" set "W_DIAG=1"
+if /i "%~1"=="rootconst" set "W_ROOTCONST=1"
+if /i "%~1"=="sectionspast" set "W_SECTIONSPAST=1"
+if /i "%~1"=="vpshader" set "W_ROOTCONST=1"
+if /i "%~1"=="vpshader" set "W_SECTIONSPAST=1"
 shift
 goto wargs
 :wargsdone
@@ -69,6 +75,9 @@ set "VICTORY_COMPOSE=1"
 rem Both of these are part of the SHADER CACHE KEY (shader_cache.rs:65-83): entries warmed
 rem without them are never found by a run that sets them. Keep in step with run-corgi.cmd.
 set "VICTORY_F16_NEAREST=1"
+rem Ports from other forks that change translations (run-drae.cmd rootconst / sectionspast / vpshader).
+if defined W_ROOTCONST set "VICTORY_ROOT_CONST_TERMS=1"
+if defined W_SECTIONSPAST set "VICTORY_SECTIONS_PAST=1"
 if not defined W_PAIRSALL set "VICTORY_PAIRED_ONLY=b5b838548eaa4050638308fb2c805641,2431bbe7dc154ad759d20bc954829c1c"
 set "VICTORY_LOG=warn"
 set "EXE=target\release\victory.exe"
