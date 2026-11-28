@@ -195,6 +195,11 @@ set "A_SLOTSAUTO="
 set "A_VPG_VPPERF="
 set "A_VPG_VPSHADER="
 set "A_VPG_VPFIX="
+set "A_VPG_VPMEM="
+set "A_VP_TEXMAX="
+set "A_VP_TEXBLOCK16="
+set "A_VP_POOLTIGHT="
+set "A_VP_SHAREDPRELUDE="
 set "A_VP_ALIASPIN="
 set "A_VP_TITLEWINDOW="
 set "A_VP_SAVELENIENT="
@@ -286,6 +291,15 @@ if /i "%~1"=="twinsoff" set "A_VP_TWINSOFF=1"
 if /i "%~1"=="fastdetile" set "A_VP_FASTDETILE=1"
 if /i "%~1"=="askearly" set "A_VP_ASKEARLY=1"
 if /i "%~1"=="nodred" set "A_VP_NODRED=1"
+if /i "%~1"=="texmax" set "A_VP_TEXMAX=1"
+if /i "%~1"=="texblock16" set "A_VP_TEXBLOCK16=1"
+if /i "%~1"=="pooltight" set "A_VP_POOLTIGHT=1"
+if /i "%~1"=="sharedprelude" set "A_VP_SHAREDPRELUDE=1"
+if /i "%~1"=="vpmem" set "A_VPG_VPMEM=1"
+if /i "%~1"=="vpmem" set "A_VP_TEXMAX=1"
+if /i "%~1"=="vpmem" set "A_VP_TEXBLOCK16=1"
+if /i "%~1"=="vpmem" set "A_VP_POOLTIGHT=1"
+if /i "%~1"=="vpmem" set "A_VP_SHAREDPRELUDE=1"
 if /i "%~1"=="vpfix" set "A_VPG_VPFIX=1"
 if /i "%~1"=="vpfix" set "A_VP_ALIASPIN=1"
 if /i "%~1"=="vpfix" set "A_VP_TITLEWINDOW=1"
@@ -331,6 +345,11 @@ rem             depthcheck compareapart emptyunmap idlepressure keepchanges mapc
 rem   vpshader  rootconst sectionspast - they change translations, so they are part of the shader
 rem             cache key: the first run with them translates anew (or warm with the same switch set)
 rem   vpperf    helperprio twinsoff fastdetile askearly nodred
+rem   vpmem     less card and PC memory (28/11, second round): texmax (VICTORY_TEXTURE_MAX=auto: host
+rem             copies of compressed textures without their largest levels - 1024 px, then 512 and 256 as
+rem             the card fills; costs some sharpness), texblock16 (16 MiB texture blocks, not 64),
+rem             pooltight (textures take the fullest block they fit), sharedprelude (preludes record into
+rem             their list's allocator: about 1.3 GB less commit upstream)
 rem Not in a group: lowearly (3.2 GB of low address space reserved early; upstream with the builder,
 rem so try it with rt) and budgetsized (only cards with a budget of 12 GiB or less, and the
 rem VICTORY_CARD_BUFFERS_MB set above still wins for buffers; on this 16 GB card it does nothing).
@@ -358,6 +377,10 @@ if defined A_VP_TWINSOFF set "VICTORY_FILLER_TWINS_OFF=1"
 if defined A_VP_FASTDETILE set "VICTORY_FAST_DETILE=1"
 if defined A_VP_ASKEARLY set "VICTORY_ASK_EARLY=2"
 if defined A_VP_NODRED set "VICTORY_D3D12_DRED="
+if defined A_VP_TEXMAX set "VICTORY_TEXTURE_MAX=auto"
+if defined A_VP_TEXBLOCK16 set "VICTORY_TEXTURE_BLOCK_MB=16"
+if defined A_VP_POOLTIGHT set "VICTORY_POOL_TIGHT=1"
+if defined A_VP_SHAREDPRELUDE set "VICTORY_SHARED_PRELUDE=1"
 
 rem --- the faster ways, unless "safe"
 if defined A_SAFE (
@@ -514,6 +537,11 @@ if defined A_VP_FASTDETILE if not defined A_VPG_VPPERF set "TAG=%TAG%-fastdetile
 if defined A_VP_ASKEARLY if not defined A_VPG_VPPERF set "TAG=%TAG%-askearly"
 if defined A_VP_NODRED if not defined A_VPG_VPPERF set "TAG=%TAG%-nodred"
 if defined A_VPG_VPPERF set "TAG=%TAG%-vpperf"
+if defined A_VP_TEXMAX if not defined A_VPG_VPMEM set "TAG=%TAG%-texmax"
+if defined A_VP_TEXBLOCK16 if not defined A_VPG_VPMEM set "TAG=%TAG%-texblock16"
+if defined A_VP_POOLTIGHT if not defined A_VPG_VPMEM set "TAG=%TAG%-pooltight"
+if defined A_VP_SHAREDPRELUDE if not defined A_VPG_VPMEM set "TAG=%TAG%-sharedprelude"
+if defined A_VPG_VPMEM set "TAG=%TAG%-vpmem"
 if defined VICTORY_INDIRECT_WIDE set "TAG=%TAG%-wide"
 if defined VICTORY_WIDE_THREADS set "TAG=%TAG%-pool%VICTORY_WIDE_THREADS%"
 if defined VICTORY_QUICK_FIND_SLOTS set "TAG=%TAG%-slots%VICTORY_QUICK_FIND_SLOTS%"
