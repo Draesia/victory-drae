@@ -75,6 +75,12 @@ rem                            texture hashed a frame in the city, 16 ms of the 
 rem                            here (a quarter of 8 threads). Same change found either way; not
 rem                            in the shader cache key, no warm needed.
 rem   run-corgi.cmd fasthash4  as "fasthash" with 4 helpers (VICTORY_TEXTURE_HASH_THREADS=4)
+rem   run-drae.cmd wcnoback   VICTORY_WC_NO_BACK=1 + VICTORY_WC_NO_BACK_MIN_KB=1024 (fqxx leonida-pr
+rem                            23adcf6, 27/11): copies of 1 MiB+ wholly in the title's write-combined
+rem                            memory get no write-back of shader writes. Its author measured the
+rem                            copy-back step 16.2 -> 5.5 ms. Without MIN_KB cutscenes went near black.
+rem                            In victory-drae master since the leonida-pr merge (9df538c).
+rem   run-drae.cmd best       the best measured set: bar4 thin4 panel pairs-all wide novol wcnoback
 rem   run-corgi.cmd slots-auto leave VICTORY_DYNAMIC_SLOTS unset so the ported capped-heap
 rem                            default (606,784 slots) applies instead of the 524,288 set here
 rem   run-corgi.cmd land4      4 landing threads instead of 2 (merging fetched pieces is ~8 ms)
@@ -243,6 +249,17 @@ if /i "%~1"=="fetchcheck"  set "A_FETCHCHECK=1"
 if /i "%~1"=="relaycopy0"  set "A_RELAYCOPY0=1"
 if /i "%~1"=="window0"     set "A_WINDOW0=1"
 if /i "%~1"=="planenow"    set "A_PLANENOW=1"
+if /i "%~1"=="wcnoback"    set "VICTORY_WC_NO_BACK=1"
+if /i "%~1"=="wcnoback"    set "VICTORY_WC_NO_BACK_MIN_KB=1024"
+if /i "%~1"=="best"        set "A_BAR=1"
+if /i "%~1"=="best"        set "VICTORY_WINDOWS_BAR_MB=4096"
+if /i "%~1"=="best"        set "VICTORY_THIN_THREADS=4"
+if /i "%~1"=="best"        set "VICTORY_PANEL=1"
+if /i "%~1"=="best"        set "A_PAIRSALL=1"
+if /i "%~1"=="best"        set "VICTORY_INDIRECT_WIDE=force"
+if /i "%~1"=="best"        set "A_NOVOL=1"
+if /i "%~1"=="best"        set "VICTORY_WC_NO_BACK=1"
+if /i "%~1"=="best"        set "VICTORY_WC_NO_BACK_MIN_KB=1024"
 rem Ports from other forks (viportlive.com list, 28/11), each off unless named; see below.
 if /i "%~1"=="aliaspin" set "A_VP_ALIASPIN=1"
 if /i "%~1"=="titlewindow" set "A_VP_TITLEWINDOW=1"
@@ -299,6 +316,7 @@ rem plane before the next draw or dispatch, not only when the list closes (host.
 rem the title's tile classes then read this frame's classes, not the last. No fps cost measured
 rem (28/11); it did not stop the foliage flicker.
 if defined A_PLANENOW set "VICTORY_PLANE_NOW=1"
+if defined VICTORY_WC_NO_BACK if not defined VICTORY_WC_NO_BACK_MIN_KB set "VICTORY_WC_NO_BACK_MIN_KB=1024"
 
 rem --- ports from other forks (28/11, branch port/viportlive), every one off unless asked for.
 rem Each sets one VICTORY_* switch and adds its name to the log. Groups, for A/B runs:
@@ -464,6 +482,7 @@ if defined A_FETCHCHECK set "TAG=%TAG%-fetchcheck"
 if defined A_RELAYCOPY0 set "TAG=%TAG%-relaycopy0"
 if defined A_WINDOW0 set "TAG=%TAG%-window0"
 if defined A_PLANENOW set "TAG=%TAG%-planenow"
+if defined VICTORY_WC_NO_BACK set "TAG=%TAG%-wcnoback"
 if defined A_VP_ALIASPIN set "TAG=%TAG%-aliaspin"
 if defined A_VP_TITLEWINDOW set "TAG=%TAG%-titlewindow"
 if defined A_VP_SAVELENIENT set "TAG=%TAG%-savelenient"
