@@ -2127,6 +2127,51 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
+/// `VICTORY_IDLE_PRESSURE=1`: see [`let_go_idle`].
+fn idle_pressure() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_PRESSURE").is_some_and(|v| v == "1"))
+}
+
+/// Whether the PC is short of memory, as upstream's `residency::refresh`
+/// tells it (this tree has no such module): on at 3 GiB of physical memory
+/// or 4 GiB of commit left, off again above 5 and 6 GiB. Sampled at most
+/// once a second; asked only with [`idle_pressure`].
+fn host_pressured() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    const GIB: u64 = 1 << 30;
+    static PRESSURED: AtomicBool = AtomicBool::new(false);
+    static SAMPLED_MS: AtomicU64 = AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let last = SAMPLED_MS.load(Relaxed);
+    if last != 0 && now < last + 1000 {
+        return PRESSURED.load(Relaxed);
+    }
+    SAMPLED_MS.store(now, Relaxed);
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return PRESSURED.load(Relaxed);
+    }
+    let (physical, commit) = (m.ullAvailPhys, m.ullAvailPageFile);
+    let was = PRESSURED.load(Relaxed);
+    let now_pressured = if was { physical < 5 * GIB || commit < 6 * GIB } else { physical <= 3 * GIB || commit <= 4 * GIB };
+    if now_pressured != was {
+        PRESSURED.store(now_pressured, Relaxed);
+        tracing::info!(
+            physical_free_mib = physical >> 20,
+            available_commit_mib = commit >> 20,
+            "host memory pressure {} (VICTORY_IDLE_PRESSURE: idle texture copies go after 5 s)",
+            if now_pressured { "on" } else { "cleared" }
+        );
+    }
+    now_pressured
+}
+
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
@@ -2149,7 +2194,13 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
+    // The card's room says nothing of the PC's: what the card spills to
+    // system memory is commit too. Short of it ([`host_pressured`]),
+    // idle copies go after seconds, not the minutes room on the card keeps them.
     let (idle_ms, most) = match memory {
+        // (`VICTORY_IDLE_PRESSURE=1`, off: avatarmanz/VIctory-7900XTX #206,
+        // via trustno1-coder/VIctory-NVIDIA 00a21ef45.)
+        _ if idle_pressure() && host_pressured() => (5_000, u64::MAX),
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
