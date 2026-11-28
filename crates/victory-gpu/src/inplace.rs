@@ -348,6 +348,12 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    // `VICTORY_EMPTY_UNMAP_KEEP=1` (off; TaynanGT/Vice-Tay #351): an empty
+    // range touches no view. Off: handled like any other, as before.
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if len == 0 && *KEEP.get_or_init(|| std::env::var_os("VICTORY_EMPTY_UNMAP_KEEP").is_some_and(|v| v == "1")) {
+        return;
+    }
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
@@ -1455,5 +1461,19 @@ mod tests {
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn views_gone_empty_range_leaves_existing_views_alone() {
+        if std::env::var_os("VICTORY_EMPTY_UNMAP_KEEP").is_none_or(|v| v != "1") {
+            return;
+        }
+        let base = 0x7_9000_0000usize;
+        let section = 0x77_0001usize;
+        title_memory_view(base, K64, section, 0);
+        views_gone(base, 0);
+        assert_eq!(cover(base, K64), Cover::Run(section, 0));
+        views_gone(base, K64);
+        assert_eq!(cover(base, K64), Cover::None);
     }
 }
