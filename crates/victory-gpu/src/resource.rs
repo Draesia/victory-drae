@@ -3210,7 +3210,13 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
-    if raw != key {
+    // `VICTORY_FILLER_TWINS_OFF=1` (off; after trustno1-coder/VIctory-NVIDIA
+    // 5b3675898, which compiles this out of release builds): the count for
+    // the log is not kept, and no second lock or scan is taken per lookup.
+    // The cache itself (`key`) is the same either way.
+    static TWINS_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let twins_off = *TWINS_OFF.get_or_init(|| std::env::var_os("VICTORY_FILLER_TWINS_OFF").is_some_and(|v| v == "1"));
+    if !twins_off && raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {
             let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
