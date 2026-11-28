@@ -6127,7 +6127,19 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
+        // `VICTORY_COMPARE_APART=1` (off; trustno1-coder/VIctory-NVIDIA
+        // d1fe0bd01 and fdc8bbc56): the compare of card copies goes in an
+        // ExecuteCommandLists call of its own after the title's lists, so a
+        // buffer a title list left promoted to COPY_DEST decays to COMMON
+        // first (D3D12 error 538); the timing markers still follow it. Off:
+        // in the same call as the lists, as before.
+        static APART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let apart = *APART.get_or_init(|| std::env::var_os("VICTORY_COMPARE_APART").is_some_and(|v| v == "1"));
+        let mut compare_at = None;
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+            if apart {
+                compare_at = Some(lists.len());
+            }
             lists.push(Some(check));
         }
         split.part(4);
@@ -6147,6 +6159,7 @@ impl Host {
             lists.insert(0, Some(ahead));
             lists.push(Some(behind));
             firsts.iter_mut().for_each(|first| *first += 1);
+            compare_at = compare_at.map(|at| at + 1);
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
@@ -6157,14 +6170,19 @@ impl Host {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
+                compare_at = compare_at.map(|at| at + 1);
             }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let (lists, compare) = lists.split_at(compare_at.unwrap_or(lists.len()));
+            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).filter(|&n| n <= lists.len()).collect();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
+                }
+                if !compare.is_empty() {
+                    self.queue.ExecuteCommandLists(compare);
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
@@ -6202,19 +6220,23 @@ impl Host {
             working(was_working);
             return Some((submitted, sent));
         }
+        let (lists, compare) = lists.split_at(compare_at.unwrap_or(lists.len()));
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
         let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
             firsts
                 .iter()
+                .enumerate()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
-                .map(|(&a, &b)| &lists[a..b])
+                // With the compare apart, a leading timeline marker goes with
+                // the first timed group (fdc8bbc56); as before otherwise.
+                .map(|((i, &a), &b)| &lists[if i == 0 && apart { 0 } else { a }..b.min(lists.len())])
                 .collect()
         } else {
-            vec![&lists[..]]
+            vec![lists]
         };
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups = [lists];
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
@@ -6222,6 +6244,9 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
+                if i + 1 == groups.len() && !compare.is_empty() {
+                    self.queue.ExecuteCommandLists(compare);
+                }
                 self.card_sent();
                 let waited = self
                     .queue
