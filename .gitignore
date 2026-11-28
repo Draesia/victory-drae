@@ -87,4 +87,6 @@ logs/**
 /victory-settings.txt
 /victory-settings.*.txt
 # What the in-game debugger writes (frame pictures from the game: never part of this repository)
+/drae-settings.txt
+# run-drae.cmd diag: the in-game debugger's captures
 /debugger/
