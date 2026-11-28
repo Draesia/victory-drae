@@ -82,6 +82,7 @@ fn build() -> [u8; 32] {
             "VICTORY_PAIRS_FIRST",
             "VICTORY_PAIRED_ONLY",
             "VICTORY_THREAD_TICKET",
+            "VICTORY_ROOT_CONST_TERMS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

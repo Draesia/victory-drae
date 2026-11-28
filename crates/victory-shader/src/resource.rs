@@ -653,8 +653,14 @@ impl<'a> Tracer<'a> {
             dynamic: Some(v),
         };
         if let Some(reg) = self.inputs[v.0 as usize] {
+            // `VICTORY_ROOT_CONST_TERMS=1` (off; Marvisak/VIctory #2154): dword 0
+            // of root constants is a dynamic term like their other dwords, not
+            // an address base. Part of the shader cache key.
+            static CONST_TERMS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let const_terms =
+                *CONST_TERMS.get_or_init(|| std::env::var_os("VICTORY_ROOT_CONST_TERMS").is_some_and(|v| v == "1"));
             return match self.param_of(reg) {
-                Some((_, 0)) => Sum {
+                Some((p, 0)) if !const_terms || self.layout[p].root != RootType::Constants => Sum {
                     base: Some(v),
                     offset: 0,
                     dynamic: None,
