@@ -227,6 +227,8 @@ struct Aside {
     list: ID3D12CommandList,
     fence: ID3D12Fence,
     event: windows::Win32::Foundation::HANDLE,
+    progress: mapping_fence::Progress,
+    /// The fence's last value without `VICTORY_MAPPING_CONFIRM`.
     value: u64,
     _keep: (ID3D12CommandAllocator, [ID3D12Resource; 2]),
 }
@@ -286,17 +288,31 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 list: list.cast()?,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 event: CreateEventW(None, false, false, None)?,
+                progress: Default::default(),
                 value: 0,
                 _keep: (allocator, [from, to]),
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
-        a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-        a.value += 1;
-        a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+        // `VICTORY_MAPPING_CONFIRM=1` (off; TaynanGT/Vice-Tay 42ea1ad6e,
+        // with NotADonky43): the fence is confirmed before success is
+        // returned, a removed device's fence value or a failed wait is an
+        // error, and an unconfirmed submission is not run again. Off: signal
+        // and wait as before.
+        static CONFIRM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *CONFIRM.get_or_init(|| std::env::var_os("VICTORY_MAPPING_CONFIRM").is_some_and(|v| v == "1")) {
+            a.progress.run(
+                || a.queue.ExecuteCommandLists(&[Some(a.list.clone())]),
+                |value, recovering| mapping_fence::confirm(device, &a.queue, &a.fence, a.event, value, recovering),
+            )?;
+        } else {
+            a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
+            a.value += 1;
+            a.queue.Signal(&a.fence, a.value)?;
+            if a.fence.GetCompletedValue() < a.value {
+                a.fence.SetEventOnCompletion(a.value, a.event)?;
+                WaitForSingleObject(a.event, INFINITE);
+            }
         }
     }
     let us = started.elapsed().as_micros() as u64;
@@ -3955,6 +3971,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+mod mapping_fence;
 mod card_steps;
 mod clock;
 pub(crate) mod indirects;
