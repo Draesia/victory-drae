@@ -457,14 +457,36 @@ fn library() -> Option<&'static Library> {
         .as_ref()
 }
 
+/// vkd3d-proton refuses a zero-length blob whose pointer is not null; a Rust
+/// empty slice's pointer never is.
+/// Only with `VICTORY_NULL_EMPTY_BLOB=1` (off): without it the pointer is
+/// passed as before (trustno1-coder/VIctory-NVIDIA d93777698).
+fn null_when_empty(bytes: &[u8]) -> *const std::ffi::c_void {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if bytes.is_empty() && *ON.get_or_init(|| std::env::var_os("VICTORY_NULL_EMPTY_BLOB").is_some_and(|v| v == "1")) {
+        return std::ptr::null();
+    }
+    bytes.as_ptr().cast()
+}
+
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
+        let pointer = null_when_empty(bytes);
+        let mut library: Option<ID3D12PipelineLibrary> = None;
         // SAFETY: the bytes outlive the library (kept beside it).
         unsafe {
-            device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
+            (Interface::vtable(device).CreatePipelineLibrary)(
+                Interface::as_raw(device),
+                pointer,
+                bytes.len(),
+                &ID3D12PipelineLibrary::IID,
+                (&raw mut library).cast(),
+            )
+            .ok()?;
         }
+        library.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?.cast()
     };
     if !blob.bytes().is_empty() {
         match make(blob.bytes()) {
