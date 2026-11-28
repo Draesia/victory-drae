@@ -2796,6 +2796,9 @@ impl State {
         else {
             return false;
         };
+        static DEPTH_CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let depth_check =
+            *DEPTH_CHECK.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_DEPTH_CHECK").is_some_and(|v| v == "1"));
         let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
             t.used.iter().find(|u| {
                 u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
@@ -2803,8 +2806,12 @@ impl State {
             let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
                 return None;
             };
-            let resource = match crate::descriptor::view(table + u64::from(offset) * 4)? {
-                View::Shader(r, _) | View::Unordered(r, ..) => r,
+            // `VICTORY_AMBIENT_DEPTH_CHECK=1` (off): the view must be of the kind
+            // asked for, and the depth of the image's size; the depth is bound
+            // for the resolve pass only (D3D12 error 646). Off: as before.
+            let resource = match (kind, crate::descriptor::view(table + u64::from(offset) * 4)?) {
+                (ResourceType::Srv, View::Shader(r, _)) | (ResourceType::Uav, View::Unordered(r, ..)) => r,
+                (_, View::Shader(r, _) | View::Unordered(r, ..)) if !depth_check => r,
                 _ => return None,
             };
             let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
@@ -2821,19 +2828,48 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
         };
-        let image = entry(ResourceType::Uav, at);
-        let depth = match role {
-            Role::Resolve => entry(ResourceType::Srv, DEPTH),
-            Role::Radiance | Role::Air => image,
-        };
-        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
-            once!(?role, "no stand-in for the indirect light: other tables");
-            return false;
+        let (of, image, depth) = if !depth_check {
+            // As before the port: the depth is bound for every role (the
+            // image itself where there is none), sizes compared below.
+            let image = entry(ResourceType::Uav, at);
+            let depth = match role {
+                Role::Resolve => entry(ResourceType::Srv, DEPTH),
+                Role::Radiance | Role::Air => image,
+            };
+            let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+                once!(?role, "no stand-in for the indirect light: other tables");
+                return false;
+            };
+            if (seen.Width, seen.Height) != (of.Width, of.Height) {
+                once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+                return false;
+            }
+            (of, image, Some(depth))
+        } else {
+            let Some((of, image)) = entry(ResourceType::Uav, at) else {
+                once!(?role, "no stand-in for the indirect light: missing image UAV");
+                return false;
+            };
+            let depth = match role {
+                Role::Resolve => {
+                    let Some((seen, depth)) = entry(ResourceType::Srv, DEPTH) else {
+                        once!(?role, "no stand-in for the indirect light: missing depth SRV");
+                        return false;
+                    };
+                    if (seen.Width, seen.Height) != (of.Width, of.Height) {
+                        once!(?role, "no stand-in for the indirect light: depth dimensions differ");
+                        return false;
+                    }
+                    Some(depth)
+                }
+                Role::Radiance | Role::Air => None,
+            };
+            (of, image, depth)
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if role == Role::Resolve { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != (role == Role::Air) {
+        if of.Format.0 != format || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
