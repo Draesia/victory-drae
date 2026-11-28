@@ -81,9 +81,12 @@ Thumbs.db
 logs/**
 # NVIDIA's own files (Get-NVIDIA-DLSS.cmd fetches them from NVIDIA; never part of this repository)
 /nvidia-sdk/
+# Microsoft's D3D12 Agility SDK runtime (Get-D3D12-Agility.cmd fetches it from nuget.org)
+/d3d12-agility/
 # What the F1 menu saved
 /victory-settings.txt
 /victory-settings.*.txt
+# What the in-game debugger writes (frame pictures from the game: never part of this repository)
 /drae-settings.txt
 # run-drae.cmd diag: the in-game debugger's captures
 /debugger/

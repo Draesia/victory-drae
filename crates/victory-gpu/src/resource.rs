@@ -393,6 +393,11 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Since the start: depth planes given their twins in the middle of a list,
+/// just before a draw tests against them (`HostList::twin_plane_now`).
+#[cfg(windows)]
+pub(crate) static PLANES_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The colour twin of title texture `this`, if it has one.
 #[cfg(windows)]
 pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
@@ -1170,6 +1175,10 @@ pub(crate) struct HostTexture {
     /// The title's level its level 0 is ([`held_only`]): larger levels have
     /// no place in it.
     pub(crate) base: u32,
+    /// The level `VICTORY_TEXTURE_MAX` held it to ([`capped_level`]; 0:
+    /// none), and the bytes of the larger levels it went without for that.
+    pub(crate) cap: u32,
+    saved: u64,
     /// Tells host copies apart that one texture had one after the other.
     pub(crate) serial: u64,
     /// Made in place of one with fewer levels: the slots that show that one
@@ -1353,7 +1362,9 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    // (Not past the level `VICTORY_TEXTURE_MAX` held it to: such a copy
+    // keeps its cap until it is let go, also when the card has room again.)
+    if host.base == 0 || host.base <= base_level(&r.desc, first).max(host.cap) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -1385,6 +1396,39 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A title texture held alive by an owned reference ([`alias_of`]); the
+/// reference is let go when this is dropped. Fork PR #1336 (CwWwWwW,
+/// f8fab6fb), as carried in CuteBooty/victory-8gb.
+///
+/// Only with `VICTORY_ALIAS_PIN=1` (off by default): without it nothing is
+/// pinned and the bare pointer comes back as before the port.
+#[cfg(windows)]
+pub(crate) struct Held(This, bool);
+
+#[cfg(windows)]
+impl Held {
+    /// The texture the handle keeps alive.
+    pub(crate) fn get(&self) -> This {
+        self.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        if self.1 {
+            crate::object::release_boxed::<Resource>(self.0);
+        }
+    }
+}
+
+/// `VICTORY_ALIAS_PIN=1`: [`alias_of`] pins what it finds (fork PR #1336).
+#[cfg(windows)]
+fn alias_pin() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_PIN").is_some_and(|v| v == "1"))
+}
+
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
@@ -1413,8 +1457,32 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// all zeros from a first stage that held light (run 88).
 /// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
 /// of one level and one layer, as at first.
+///
+/// The texture is pinned under the table's lock and handed back held: once
+/// the lock is let go the title can drop its last reference, and the
+/// caller's alias copy still needs it (use-after-free, or a copy from the
+/// next texture at the same address). One already being released is not
+/// returned. Fork PR #1336 (CwWwWwW, f8fab6fb).
 #[cfg(windows)]
-pub(crate) fn alias_of(this: This) -> Option<This> {
+pub(crate) fn alias_of(this: This) -> Option<Held> {
+    if !alias_pin() {
+        return alias_with(this, |other| Held(other, false));
+    }
+    alias_with(this, |other| crate::object::add_ref_alive(other).then(|| Held(other, true))).flatten()
+}
+
+/// Whether [`alias_of`] would find a texture for `this`, for callers that
+/// only ask: nothing is pinned, so none of them can end up dropping the
+/// texture's last reference.
+#[cfg(windows)]
+pub(crate) fn is_aliased(this: This) -> bool {
+    alias_with(this, |_| ()).is_some()
+}
+
+/// The lookup behind [`alias_of`]: `found` runs on the texture while the
+/// table's lock is still held.
+#[cfg(windows)]
+fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
@@ -1475,7 +1543,8 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
             );
         }
     }
-    same.then_some(other)
+    // (Still under `targets`: a texture leaves the table before it is freed.)
+    same.then(|| found(other))
 }
 
 /// Whether host copies are made on first use. On by default;
@@ -1628,13 +1697,27 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
             if first != u32::MAX {
                 base = base_level(&r.desc, first);
             }
+        }
+        // `VICTORY_TEXTURE_MAX`: a block-compressed texture the title places
+        // in memory goes without its levels over the cap ([`capped_level`]),
+        // as one viewed from a later level goes without the larger ones; not
+        // one made level by level, and the store does not make it whole.
+        // (Such a texture is never another's alias: `alias_of` asks for
+        // texels of width 1.)
+        let held = base;
+        let mut cap = 0;
+        if shape_fits && tiled.is_none() && r.host.placed.load(Relaxed) {
+            cap = capped_level(&r.desc);
+        }
+        if cap > base {
+            base = cap;
         }
         let texture = match texture {
             Some(texture) => Some(texture),
@@ -1662,8 +1745,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => HostTexture::new(texture, state),
         };
         host.base = base;
+        if base > held {
+            host.cap = base;
+            host.saved = capped_bytes(&r.desc, held, base);
+            for (i, n) in [1, host.saved, 1, host.saved].into_iter().enumerate() {
+                CAPPED[i].fetch_add(n, Relaxed);
+            }
+        }
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
-        if base > 0 {
+        if held > 0 {
             HELD[0].fetch_add(1, Relaxed);
             HELD[1].fetch_add(host.bytes, Relaxed);
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
@@ -1821,6 +1911,218 @@ fn room_percent() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or(90, |percent| percent.clamp(50, 97))
     })
+}
+
+/// `VICTORY_TEXTURE_MAX` as it is set ([`texture_max`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextureMax {
+    Off,
+    Pixels(u64),
+    Auto,
+}
+
+/// What `VICTORY_TEXTURE_MAX` says: unset, 0 or not a number, no cap.
+fn texture_max_of(value: Option<&str>) -> TextureMax {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("auto") => TextureMax::Auto,
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .map_or(TextureMax::Off, TextureMax::Pixels),
+        None => TextureMax::Off,
+    }
+}
+
+/// The cap per side of `VICTORY_TEXTURE_MAX=auto` while `percent` of the
+/// card's budget is in use: 1024 pixels under 70, 512 under 85, then 256.
+fn cap_for(percent: u64) -> u64 {
+    match percent {
+        0..70 => 1024,
+        70..85 => 512,
+        _ => 256,
+    }
+}
+
+/// How many of its largest levels a texture of `width` by `height` texels
+/// and `mips` levels, in blocks of `block` texels a side, goes without for
+/// no side to pass `max`: one level at least stays, and each level that
+/// stays is whole blocks (else fewer go).
+fn levels_over(width: u64, height: u64, mips: u32, block: u64, max: u64) -> u32 {
+    let block = block.max(1);
+    let whole = |side: u64| side != 0 && side.is_multiple_of(block);
+    let mut skip = 0;
+    while (width.max(height) >> skip) > max
+        && skip + 1 < mips
+        && whole(width >> (skip + 1))
+        && whole(height >> (skip + 1))
+    {
+        skip += 1;
+    }
+    skip
+}
+
+/// The bytes of levels `from` to `to` (not `to`) of a texture of `width` by
+/// `height` texels in blocks of `block` texels a side and `bytes` bytes, as
+/// the host lays them out without padding.
+fn level_bytes(width: u64, height: u64, block: u64, bytes: u64, from: u32, to: u32) -> u64 {
+    let block = block.max(1);
+    (from..to)
+        .map(|k| (width >> k).max(1).div_ceil(block) * (height >> k).max(1).div_ceil(block) * bytes)
+        .sum()
+}
+
+/// The cap per side of host copies of block-compressed textures the title
+/// places in memory, in pixels; `None`: no cap, as before.
+/// `VICTORY_TEXTURE_MAX=<pixels>` sets one; `VICTORY_TEXTURE_MAX=auto` lets
+/// it follow the card's memory ([`cap_for`]: 1024 while under 70 % of the
+/// budget is in use, 512 to 85 %, then 256), in use as [`room`] counts it,
+/// asked at most every tenth of a second. A copy so capped begins at the
+/// title's first level that fits ([`capped_level`]) and keeps that until it
+/// is let go. Made for a card that is full: a Radeon RX 9070 XT of 16 GB
+/// was said to have 12.5 to 14 GB in use of a budget of 12.7 to 13 GB, some
+/// 10 GB more in the PC's memory, and 10 to 14 frames a second from the
+/// paging. Not measured here yet. After VIctory-Belobug-AMD ebd990d
+/// (`over_cap`; there on by default).
+#[cfg(windows)]
+fn texture_max() -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    match texture_max_set() {
+        TextureMax::Off => None,
+        TextureMax::Pixels(n) => Some(n),
+        TextureMax::Auto => {
+            // The tenth of a second of the last asking, counted from 1, and
+            // the share in use then in the low 8 bits.
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let tenth = crate::host::now_ms() / 100 + 1;
+            let last = LAST.load(Relaxed);
+            let percent = if last >> 8 == tenth {
+                last & 0xff
+            } else {
+                let percent = match crate::host::host().and_then(|h| h.video_memory()) {
+                    Some([budget, used, ..]) => {
+                        let used = used.saturating_sub(crate::pool::texture_room())
+                            + crate::shadow::card_room_kept()
+                            + targets_room_kept();
+                        (used * 100 / budget.max(1)).min(255)
+                    }
+                    None => 0,
+                };
+                LAST.store((tenth << 8) | percent, Relaxed);
+                CAPPED[4].store(percent, Relaxed);
+                percent
+            };
+            Some(cap_for(percent))
+        }
+    }
+}
+
+/// `VICTORY_TEXTURE_MAX` ([`texture_max`]), read once.
+#[cfg(windows)]
+fn texture_max_set() -> TextureMax {
+    static SET: std::sync::OnceLock<TextureMax> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| texture_max_of(std::env::var("VICTORY_TEXTURE_MAX").ok().as_deref()))
+}
+
+/// The title's level a host copy of the texture `desc` begins at under
+/// [`texture_max`] (0: all of it, as without): of a 2D block-compressed
+/// texture of one layer and several levels that the title fills, in a
+/// console layout the upload reads ([`read_from`]). Render targets, depth,
+/// unordered access, other formats, arrays, cubes and volumes keep all
+/// their levels.
+#[cfg(windows)]
+fn capped_level(desc: &ResourceDesc) -> u32 {
+    texture_max().map_or(0, |max| capped_level_at(desc, max))
+}
+
+/// [`capped_level`] for a cap of `max` pixels.
+#[cfg(windows)]
+fn capped_level_at(desc: &ResourceDesc, max: u64) -> u32 {
+    const TEXTURE_2D: u32 = 3;
+    let Some((_, block)) = element(desc.format).filter(|&(_, block)| block == 4) else {
+        return 0;
+    };
+    if !fills(desc)
+        || desc.dimension != TEXTURE_2D
+        || desc.depth_or_array_size != 1
+        || desc.mip_levels <= 1
+        || desc.sample_count > 1
+    {
+        return 0;
+    }
+    let mips = u32::from(desc.mip_levels);
+    let skip = levels_over(desc.width, u64::from(desc.height), mips, block, max);
+    if skip == 0 {
+        return 0;
+    }
+    let Some(t) = texture_layout(desc).filter(|t| t.planes.len() == 1) else {
+        return 0;
+    };
+    let layout = &t.planes[0].layout;
+    if layout.desc.swizzle.xor() {
+        return 0;
+    }
+    // (The levels from there on lie together in title memory, or 0.)
+    read_from(layout, skip)
+}
+
+/// The bytes of the host copy's levels `from` to `to` of texture `desc`
+/// ([`level_bytes`]).
+#[cfg(windows)]
+fn capped_bytes(desc: &ResourceDesc, from: u32, to: u32) -> u64 {
+    element(desc.format).map_or(0, |(bytes, block)| {
+        level_bytes(desc.width, u64::from(desc.height), block, bytes, from, to)
+    })
+}
+
+/// For the texture pass (`draw.rs` `heap_textures`): the level up to which
+/// a texture placed in memory with the resource description `desc` would go
+/// without its larger levels under [`texture_max`] (0: none), by sides and
+/// format alone: its memory is waited for from there on.
+#[cfg(windows)]
+pub(crate) fn placed_cap(desc: &[u32; 14]) -> u32 {
+    let Some(max) = texture_max() else {
+        return 0;
+    };
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    const TEXTURE_2D: u32 = 3;
+    let one = fills(&d)
+        && d.dimension == TEXTURE_2D
+        && d.depth_or_array_size == 1
+        && d.sample_count <= 1;
+    match element(d.format) {
+        Some((_, 4)) if one => {
+            levels_over(d.width, u64::from(d.height), u32::from(d.mip_levels), 4, max)
+        }
+        _ => 0,
+    }
+}
+
+/// `VICTORY_TEXTURE_MAX`, for its line: host copies capped since the start
+/// and the bytes of the levels they went without; alive of them and their
+/// such bytes; the share of the card's budget in use at the last asking of
+/// `auto`.
+#[cfg(windows)]
+pub(crate) static CAPPED: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// The line of [`CAPPED`], with the memory lines; `None` without a cap.
+#[cfg(windows)]
+pub(crate) fn cap_line() -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let max = texture_max()?;
+    let [made, saved, alive, alive_saved, percent] = CAPPED.each_ref().map(|c| c.load(Relaxed));
+    let why = match texture_max_set() {
+        TextureMax::Auto => format!("auto: {percent} % of the card's budget in use at the last look"),
+        _ => "set".to_owned(),
+    };
+    Some(format!(
+        "textures capped (VICTORY_TEXTURE_MAX), since the start: {made} host copies made without their levels over the cap \
+         ({} MB of the card's left out); {alive} of them alive ({} MB left out); the cap now {max} pixels a side ({why})",
+        saved >> 20,
+        alive_saved >> 20
+    ))
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture
@@ -2064,6 +2366,51 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
+/// `VICTORY_IDLE_PRESSURE=1`: see [`let_go_idle`].
+fn idle_pressure() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_PRESSURE").is_some_and(|v| v == "1"))
+}
+
+/// Whether the PC is short of memory, as upstream's `residency::refresh`
+/// tells it (this tree has no such module): on at 3 GiB of physical memory
+/// or 4 GiB of commit left, off again above 5 and 6 GiB. Sampled at most
+/// once a second; asked only with [`idle_pressure`].
+fn host_pressured() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    const GIB: u64 = 1 << 30;
+    static PRESSURED: AtomicBool = AtomicBool::new(false);
+    static SAMPLED_MS: AtomicU64 = AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let last = SAMPLED_MS.load(Relaxed);
+    if last != 0 && now < last + 1000 {
+        return PRESSURED.load(Relaxed);
+    }
+    SAMPLED_MS.store(now, Relaxed);
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return PRESSURED.load(Relaxed);
+    }
+    let (physical, commit) = (m.ullAvailPhys, m.ullAvailPageFile);
+    let was = PRESSURED.load(Relaxed);
+    let now_pressured = if was { physical < 5 * GIB || commit < 6 * GIB } else { physical <= 3 * GIB || commit <= 4 * GIB };
+    if now_pressured != was {
+        PRESSURED.store(now_pressured, Relaxed);
+        tracing::info!(
+            physical_free_mib = physical >> 20,
+            available_commit_mib = commit >> 20,
+            "host memory pressure {} (VICTORY_IDLE_PRESSURE: idle texture copies go after 5 s)",
+            if now_pressured { "on" } else { "cleared" }
+        );
+    }
+    now_pressured
+}
+
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
@@ -2086,7 +2433,13 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
+    // The card's room says nothing of the PC's: what the card spills to
+    // system memory is commit too. Short of it ([`host_pressured`]),
+    // idle copies go after seconds, not the minutes room on the card keeps them.
     let (idle_ms, most) = match memory {
+        // (`VICTORY_IDLE_PRESSURE=1`, off: avatarmanz/VIctory-7900XTX #206,
+        // via trustno1-coder/VIctory-NVIDIA 00a21ef45.)
+        _ if idle_pressure() && host_pressured() => (5_000, u64::MAX),
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
@@ -2346,6 +2699,8 @@ impl HostTexture {
             filled: false,
             tiled: None,
             base: 0,
+            cap: 0,
+            saved: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
@@ -2371,6 +2726,8 @@ impl HostTexture {
             filled: false,
             tiled: Some(tiled),
             base: 0,
+            cap: 0,
+            saved: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
@@ -2389,6 +2746,10 @@ impl Drop for HostTexture {
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
+        }
+        if self.cap > 0 {
+            CAPPED[2].fetch_sub(1, Relaxed);
+            CAPPED[3].fetch_sub(self.saved, Relaxed);
         }
     }
 }
@@ -3096,7 +3457,13 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
-    if raw != key {
+    // `VICTORY_FILLER_TWINS_OFF=1` (off; after trustno1-coder/VIctory-NVIDIA
+    // 5b3675898, which compiles this out of release builds): the count for
+    // the log is not kept, and no second lock or scan is taken per lookup.
+    // The cache itself (`key`) is the same either way.
+    static TWINS_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let twins_off = *TWINS_OFF.get_or_init(|| std::env::var_os("VICTORY_FILLER_TWINS_OFF").is_some_and(|v| v == "1"));
+    if !twins_off && raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {
             let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
@@ -4597,6 +4964,71 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
     }
 
+    /// `VICTORY_TEXTURE_MAX`: unset, 0 and words other than `auto` set no
+    /// cap; `auto` follows the card's memory, 1024, 512 and then 256.
+    #[test]
+    fn texture_max_is_off_unless_set() {
+        assert_eq!(texture_max_of(None), TextureMax::Off);
+        assert_eq!(texture_max_of(Some("")), TextureMax::Off);
+        assert_eq!(texture_max_of(Some("0")), TextureMax::Off);
+        assert_eq!(texture_max_of(Some("big")), TextureMax::Off);
+        assert_eq!(texture_max_of(Some(" 2048 ")), TextureMax::Pixels(2048));
+        assert_eq!(texture_max_of(Some("Auto")), TextureMax::Auto);
+        assert_eq!([0, 69, 70, 84, 85, 100, 255].map(cap_for), [1024, 1024, 512, 512, 256, 256, 256]);
+    }
+
+    /// The levels a cap takes: down to the first that fits, one level at
+    /// least left, and none that is not whole blocks.
+    #[test]
+    fn a_cap_takes_the_levels_over_it() {
+        assert_eq!(levels_over(4096, 4096, 13, 4, 1024), 2);
+        assert_eq!(levels_over(4096, 4096, 13, 4, 256), 4);
+        assert_eq!(levels_over(4096, 1024, 13, 4, 1024), 2);
+        assert_eq!(levels_over(1024, 1024, 11, 4, 1024), 0);
+        assert_eq!(levels_over(1024, 1024, 11, 4, 2048), 0);
+        // (500 is whole blocks, 250 is not.)
+        assert_eq!(levels_over(1000, 1000, 10, 4, 256), 1);
+        // One level of two left.
+        assert_eq!(levels_over(64, 64, 2, 4, 16), 1);
+        assert_eq!(levels_over(64, 64, 1, 4, 16), 0);
+        // 16 texels a side: no level of 2 is whole blocks.
+        assert_eq!(levels_over(16, 16, 5, 4, 1), 2);
+        // A 1024 BC7 level is 256 by 256 blocks of 16 bytes; the 4x4 level one block.
+        assert_eq!(level_bytes(1024, 1024, 4, 16, 0, 1), 1 << 20);
+        assert_eq!(level_bytes(1024, 1024, 4, 16, 0, 2), (1 << 20) + (1 << 18));
+        assert_eq!(level_bytes(1024, 1024, 4, 16, 8, 9), 16);
+        assert_eq!(level_bytes(1024, 1024, 4, 16, 9, 11), 32);
+        assert_eq!(level_bytes(1024, 1024, 4, 16, 2, 2), 0);
+    }
+
+    /// Of a placed BC7 texture the cap takes the levels over it; of a render
+    /// target, an array or another format none.
+    #[cfg(windows)]
+    #[test]
+    fn a_cap_holds_block_compressed_textures_only() {
+        let at = |words: [u32; 14], max| {
+            // SAFETY: 56 bytes in the description's layout.
+            let d = unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+            capped_level_at(&d, max)
+        };
+        // 256x256 BC7, nine levels, 4 KiB blocks (as below).
+        let bc7 = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        assert_eq!(at(bc7, 64), 2);
+        assert_eq!(at(bc7, 256), 0);
+        let mut target = bc7;
+        target[12] = 1;
+        assert_eq!(at(target, 64), 0);
+        let mut array = bc7;
+        array[7] = 0x9_0002;
+        assert_eq!(at(array, 64), 0);
+        let mut rgba = bc7;
+        rgba[8] = 28;
+        assert_eq!(at(rgba, 64), 0);
+        let mut one = bc7;
+        one[7] = 0x1_0001;
+        assert_eq!(at(one, 64), 0);
+    }
+
     /// A placed texture viewed from a later level has a host copy of that
     /// and the smaller levels; a view from an earlier one gets another.
     #[cfg(windows)]
@@ -4628,5 +5060,49 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// Fork PR #1336 (CwWwWwW, f8fab6fb): the source a placed view aliases
+    /// is held while the caller copies it: the title may let go of its own
+    /// reference between the lookup and the copy (or a recording thread
+    /// may), and the copy still needs it.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn an_alias_source_is_held_after_the_title_releases_it() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let Some(_host) = crate::host::host() else {
+            return;
+        };
+        if !alias_pin() {
+            return;
+        }
+        let null = std::ptr::null();
+        let mut source = null;
+        let mut view = null;
+        let source_desc = ResourceDesc {
+            flags: 4,
+            ..texture(4, 4, 42, 1)
+        };
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &source_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut source),
+            S_OK
+        );
+        assert_eq!(
+            create_at_address(null, resource(source).data() as u64, &texture(4, 4, 67, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut view),
+            S_OK
+        );
+        resource(view).host.placed.store(true, Relaxed);
+        assert!(is_aliased(view), "the lookup alone finds it too");
+        let held = alias_of(view).expect("an alias source");
+        assert_eq!(held.get(), source);
+        // The title lets go: the pin, not the title's reference, keeps the
+        // source (and the copy about to be made from it) alive.
+        resource_release(source);
+        assert!(host_resource(held.get()).is_some(), "a held source is still copyable");
+        assert!(textures().contains(&(source as usize)), "the held source is not freed");
+        drop(held);
+        assert!(!textures().contains(&(source as usize)), "the last reference frees it");
+        resource_release(view);
     }
 }

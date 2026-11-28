@@ -227,6 +227,8 @@ struct Aside {
     list: ID3D12CommandList,
     fence: ID3D12Fence,
     event: windows::Win32::Foundation::HANDLE,
+    progress: mapping_fence::Progress,
+    /// The fence's last value without `VICTORY_MAPPING_CONFIRM`.
     value: u64,
     _keep: (ID3D12CommandAllocator, [ID3D12Resource; 2]),
 }
@@ -286,17 +288,31 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 list: list.cast()?,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 event: CreateEventW(None, false, false, None)?,
+                progress: Default::default(),
                 value: 0,
                 _keep: (allocator, [from, to]),
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
-        a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-        a.value += 1;
-        a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+        // `VICTORY_MAPPING_CONFIRM=1` (off; TaynanGT/Vice-Tay 42ea1ad6e,
+        // with NotADonky43): the fence is confirmed before success is
+        // returned, a removed device's fence value or a failed wait is an
+        // error, and an unconfirmed submission is not run again. Off: signal
+        // and wait as before.
+        static CONFIRM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *CONFIRM.get_or_init(|| std::env::var_os("VICTORY_MAPPING_CONFIRM").is_some_and(|v| v == "1")) {
+            a.progress.run(
+                || a.queue.ExecuteCommandLists(&[Some(a.list.clone())]),
+                |value, recovering| mapping_fence::confirm(device, &a.queue, &a.fence, a.event, value, recovering),
+            )?;
+        } else {
+            a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
+            a.value += 1;
+            a.queue.Signal(&a.fence, a.value)?;
+            if a.fence.GetCompletedValue() < a.value {
+                a.fence.SetEventOnCompletion(a.value, a.event)?;
+                WaitForSingleObject(a.event, INFINITE);
+            }
         }
     }
     let us = started.elapsed().as_micros() as u64;
@@ -358,6 +374,21 @@ static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic:
 /// 85 % of the card's budget, windows of title memory and staging buffers
 /// for five minutes with 12 GiB of the PC's memory free, and 1 GiB of
 /// scratch chunks.
+/// The most of the card's memory the layer plans with, in bytes
+/// (`VICTORY_CARD_BUDGET_MB`; none: what the system gives). Every rule
+/// that frees or holds back by the card's budget follows it, so a PC whose
+/// graphics share its 32 GB (no memory of the card's own) can keep the
+/// card's part near 9 GB.
+fn card_budget_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_CARD_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(u64::MAX, |mb| mb << 20)
+    })
+}
+
 pub(crate) fn keep_freed() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_FREED").is_none_or(|v| v != "0"))
@@ -961,6 +992,7 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         tracing::info!("host D3D12 device ready");
+        crate::upload::reserve_early();
         Ok(Host {
             device,
             queue,
@@ -1263,6 +1295,22 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 fn lazy_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
+}
+
+/// Whether a prelude made when its list first needs one records into the
+/// list's own allocator, not one of its own. A list made on a fresh
+/// allocator costs it its first block, 1.16 MB of commit on an RX 7900 XTX
+/// (`inplace::tests::lists_cost`; a list on an allocator that has one costs
+/// 0.15 MB): 1,107 preludes held 1.3 GB in run xtx-padfix. The list's
+/// allocator is idle then (the list is closed before it is submitted) and
+/// is reset only after every submission of the list ran, which is when
+/// the prelude's commands may go too; the prelude never resets it.
+/// From kripotker 0664dcc2c (via mavis140/mavis-9070xt). Here only with
+/// `VICTORY_SHARED_PRELUDE=1` (upstream: unless 0); off, an allocator of
+/// its own, as before.
+fn shared_prelude() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| lazy_prelude() && std::env::var_os("VICTORY_SHARED_PRELUDE").is_some_and(|v| v == "1"))
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -1613,6 +1661,8 @@ fn record_plane_pass(
 /// the list starts with.
 struct PreludePlan {
     allocator: ID3D12CommandAllocator,
+    /// The allocator is the host list's ([`shared_prelude`]): only the list's reset resets it.
+    shared: bool,
     list: ID3D12GraphicsCommandList,
     to_copy: Vec<D3D12_RESOURCE_BARRIER>,
     syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
@@ -1632,7 +1682,7 @@ impl PreludePlan {
         // SAFETY: the prelude is not executing (its host list has run and been reset before
         // it is submitted again); the textures are live (held by the plan).
         let recorded = unsafe {
-            self.allocator.Reset().and_then(|()| {
+            (if self.shared { Ok(()) } else { self.allocator.Reset() }).and_then(|()| {
                 list.Reset(&self.allocator, None)?;
                 if !self.to_copy.is_empty() {
                     list.ResourceBarrier(&self.to_copy);
@@ -3954,6 +4004,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+mod mapping_fence;
 mod card_steps;
 mod clock;
 pub(crate) mod indirects;
@@ -4335,13 +4386,16 @@ impl Host {
         list
     }
 
-    /// An allocator and a closed list for a prelude.
-    fn make_prelude(&self) -> Option<Prelude> {
+    /// An allocator and a closed list for a prelude: `shared`, the list's
+    /// own allocator ([`shared_prelude`]), or one of its own.
+    fn make_prelude(&self, shared: Option<&ID3D12CommandAllocator>) -> Option<Prelude> {
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
-                let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let allocator: ID3D12CommandAllocator = match shared {
+                    Some(shared) => shared.clone(),
+                    None => self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?,
+                };
                 let list: ID3D12GraphicsCommandList =
                     self.device
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
@@ -4373,7 +4427,7 @@ impl Host {
             )?;
             let prelude = OnceLock::new();
             if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
+                let _ = prelude.set(self.make_prelude(None));
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -4520,7 +4574,7 @@ impl Host {
             )?;
         }
         let code = code.ok_or_else(windows::core::Error::empty)?;
-        let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
+        let list = || self.make_prelude(None).ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
         const RESULTS: u64 = 1 << 20;
@@ -4621,7 +4675,7 @@ impl Host {
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
         if !dirty.is_empty() {
-            let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
+            let Some(sync) = work.sync.pop().or_else(|| self.make_prelude(None)) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
             let _recording = crate::timeline::span("copies in the card's memory: the list");
@@ -4778,7 +4832,7 @@ impl Host {
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
-            let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
+            let Some(check) = work.check.pop().or_else(|| self.make_prelude(None)) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let (allocator, list) = &check;
@@ -4886,9 +4940,9 @@ impl Host {
             Some(Ok((list, queue))) => (list, Some(queue)),
             Some(Err(e)) => {
                 tracing::warn!(error = %e, "no copy queue: what shaders wrote to the card's memory is fetched on the drawing queue");
-                (self.make_prelude()?, None)
+                (self.make_prelude(None)?, None)
             }
-            None => (self.make_prelude()?, None),
+            None => (self.make_prelude(None)?, None),
         };
         // SAFETY: plain objects of our own.
         unsafe {
@@ -6126,7 +6180,19 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
+        // `VICTORY_COMPARE_APART=1` (off; trustno1-coder/VIctory-NVIDIA
+        // d1fe0bd01 and fdc8bbc56): the compare of card copies goes in an
+        // ExecuteCommandLists call of its own after the title's lists, so a
+        // buffer a title list left promoted to COPY_DEST decays to COMMON
+        // first (D3D12 error 538); the timing markers still follow it. Off:
+        // in the same call as the lists, as before.
+        static APART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let apart = *APART.get_or_init(|| std::env::var_os("VICTORY_COMPARE_APART").is_some_and(|v| v == "1"));
+        let mut compare_at = None;
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+            if apart {
+                compare_at = Some(lists.len());
+            }
             lists.push(Some(check));
         }
         split.part(4);
@@ -6146,24 +6212,30 @@ impl Host {
             lists.insert(0, Some(ahead));
             lists.push(Some(behind));
             firsts.iter_mut().for_each(|first| *first += 1);
+            compare_at = compare_at.map(|at| at + 1);
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists() {
+            if let Some([front, behind]) = self.span_lists(*submitted) {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
+                compare_at = compare_at.map(|at| at + 1);
             }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let (lists, compare) = lists.split_at(compare_at.unwrap_or(lists.len()));
+            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).filter(|&n| n <= lists.len()).collect();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
+                }
+                if !compare.is_empty() {
+                    self.queue.ExecuteCommandLists(compare);
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
@@ -6201,19 +6273,23 @@ impl Host {
             working(was_working);
             return Some((submitted, sent));
         }
+        let (lists, compare) = lists.split_at(compare_at.unwrap_or(lists.len()));
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
         let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
             firsts
                 .iter()
+                .enumerate()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
-                .map(|(&a, &b)| &lists[a..b])
+                // With the compare apart, a leading timeline marker goes with
+                // the first timed group (fdc8bbc56); as before otherwise.
+                .map(|((i, &a), &b)| &lists[if i == 0 && apart { 0 } else { a }..b.min(lists.len())])
                 .collect()
         } else {
-            vec![&lists[..]]
+            vec![lists]
         };
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups = [lists];
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
@@ -6221,6 +6297,9 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
+                if i + 1 == groups.len() && !compare.is_empty() {
+                    self.queue.ExecuteCommandLists(compare);
+                }
                 self.card_sent();
                 let waited = self
                     .queue
@@ -6929,11 +7008,13 @@ impl HostList {
         if was != (u.needs, u.behind, u.writing) || copy || colour {
             self.changed_resource(resource);
         }
-        // shortcut: the depth plane's twin is not drawn into the plane
-        // here: the pass sets a pipeline and a target of ours, which a list
-        // still recording the title's commands cannot take. This use sees
-        // the plane as it was; the pass runs when the list closes
-        // (`twins_to_depth`). Counted.
+        // The depth plane's twin is not drawn into the plane here: the pass
+        // sets a pipeline and a target of ours. With `VICTORY_PLANE_NOW=1`
+        // draws and dispatches have had it drawn already, with the title's
+        // state set again (`twin_planes_now`, before they bind); otherwise,
+        // and for a copy of the depth texture, this use sees the plane as it
+        // was and the pass runs when the list closes (`twins_to_depth`).
+        // Counted.
         if copy && !colour && twin.plane.is_some() {
             u.late = true;
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
@@ -6951,11 +7032,62 @@ impl HostList {
         true
     }
 
+    /// A draw or dispatch about to be bound: the depth textures with a depth
+    /// plane whose twins this list wrote since the plane was last given them
+    /// get them now (the stencil plane's copy, then the depth plane's pass),
+    /// not when the list closes. True if a pass was recorded: it leaves a
+    /// pipeline, root signature, heaps, target, viewport, scissor and topology
+    /// of ours set, so the caller sets the title's again (`State::replay`).
+    ///
+    /// The title's tiled lighting writes each pixel's material class into the
+    /// depth plane (compute f0c91b4d2578f5bf); in the same list compute
+    /// bad01f53f53248e5 reads the plane to sort the screen's tiles by class,
+    /// and a later list draws each class with the depth test "equal" from
+    /// those tiles. Left to the list's close, the sorting read the classes of
+    /// the frame before: whole trees and plants came and went from frame to
+    /// frame (28/11, diag captures 9643-10062, the draws of vertex
+    /// 25ebc92075b62822; "used before the pass" in the frame line).
+    /// `VICTORY_PLANE_NOW=1`; off by default (the pass at the list's close
+    /// only, as before).
+    pub(crate) fn twin_planes_now(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_NOW").is_some_and(|v| v == "1")) {
+            return false;
+        }
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        if twins.is_empty() {
+            return false;
+        }
+        let due: Vec<_> = twins
+            .values_mut()
+            .filter(|u| u.twin.plane.is_some() && (u.behind[0] == Some(true) || u.late))
+            .map(|u| {
+                let copy = u.behind[0] == Some(true);
+                u.behind[0] = Some(false);
+                u.late = false;
+                (u.depth.clone(), u.twin.clone(), copy)
+            })
+            .collect();
+        drop(twins);
+        if due.is_empty() {
+            return false;
+        }
+        self.changed_something();
+        for (depth, twin, copy) in &due {
+            if *copy {
+                self.twin_copy(depth, twin, false);
+            }
+            self.pass_plane(depth, twin);
+            crate::resource::PLANES_NOW.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    }
+
     /// Records the pass that draws the twin of the depth plane of `depth`
     /// into the plane, if `twin` has one, with the moves to the states the
-    /// pass needs; the twin is left in the unordered access state. Only
-    /// for a list that records nothing of the title's afterwards
-    /// (`record_plane_pass`).
+    /// pass needs; the twin is left in the unordered access state. The pass
+    /// sets a pipeline and a target of its own: in the middle of a list only
+    /// with the title's state set again afterwards ([`Self::twin_plane_now`]).
     fn pass_plane(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
@@ -7142,14 +7274,15 @@ impl HostList {
         let keep: Vec<std::sync::Arc<crate::resource::HostTexture>> =
             states.values().map(|(_, _, copy)| copy.clone()).collect();
         drop(states);
+        let shared = shared_prelude();
         let Some((allocator, list)) = self
             .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
+            .get_or_init(|| host().and_then(|h| h.make_prelude(shared.then_some(&self.allocator))))
             .as_ref()
         else {
             fail(format_args!("no host list for a state prelude"));
         };
-        Some(PreludePlan { allocator: allocator.clone(), list: list.clone(), to_copy, syncs, barriers, _keep: keep })
+        Some(PreludePlan { allocator: allocator.clone(), shared, list: list.clone(), to_copy, syncs, barriers, _keep: keep })
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -9410,6 +9543,9 @@ impl Meter {
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
             }
+            if let Some(line) = crate::resource::cap_line() {
+                tracing::info!("{line}");
+            }
             if crate::resource::held_only() {
                 let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                 let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
@@ -9493,13 +9629,14 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
                 refused = format!(
-                    "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass",
+                    "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass, {} given just before a draw (VICTORY_PLANE_NOW)",
                     crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
                     crate::shadow::OWN_MADE.load(Ordering::Relaxed),
                     crate::resource::TWINS[0].load(Ordering::Relaxed),
                     crate::resource::TWINS[1].load(Ordering::Relaxed),
                     crate::resource::PLANES[1].load(Ordering::Relaxed),
-                    crate::resource::PLANES[2].load(Ordering::Relaxed)
+                    crate::resource::PLANES[2].load(Ordering::Relaxed),
+                    crate::resource::PLANES_NOW.load(Ordering::Relaxed)
                 ),
                 making = crate::pipeline::making(),
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
@@ -9857,8 +9994,36 @@ impl Host {
     }
 }
 
+/// The property our hook of the title's window procedure puts on the
+/// windows the title makes (`TITLE_PROC` in `victory_hle::modules::lifecycle`).
+const TITLE_HOOK: PCWSTR = w!("victory.wndproc");
+
+/// A visible top-level window of this process, as [`title_window`] finds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Candidate {
+    hwnd: usize,
+    /// Carries [`TITLE_HOOK`]: a window the title made.
+    hooked: bool,
+    /// Its client area is not empty.
+    sized: bool,
+}
+
+/// Which of `candidates` (in z-order, topmost first) is the title's: the
+/// one our hook marked, else the first with a client area. Pure, for testing.
+fn pick_title_window(candidates: &[Candidate]) -> Option<usize> {
+    candidates
+        .iter()
+        .find(|c| c.hooked)
+        .or_else(|| candidates.iter().find(|c| c.sized))
+        .map(|c| c.hwnd)
+}
+
 /// A visible top-level window of this process: the one the title made, if
-/// it made one.
+/// it made one. Not simply the first visible one: started under a
+/// pseudoconsole (from Windows Terminal, or by a process that has one), this
+/// process also owns a visible `PseudoConsoleWindow` of 0x0 pixels. When
+/// that one was above the title's window in z-order, the swap chain was made
+/// for it, and the title's window stayed white with no frame ever shown.
 fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
@@ -9868,16 +10033,65 @@ fn title_window() -> Option<HWND> {
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
             {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+                let mut area = RECT::default();
+                let sized = GetClientRect(hwnd, &mut area).is_ok() && area.right > area.left && area.bottom > area.top;
+                let hooked = !GetPropW(hwnd, TITLE_HOOK).0.is_null();
+                (*(found.0 as *mut Vec<Candidate>)).push(Candidate { hwnd: hwnd.0 as usize, hooked, sized });
             }
         }
         true.into()
     }
-    let mut found: Option<HWND> = None;
-    // SAFETY: the callback only writes `found`, which outlives the call.
+    let mut found: Vec<Candidate> = Vec::new();
+    // SAFETY: the callback only adds to `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found
+    // `VICTORY_TITLE_WINDOW=1` (off): the window our hook marked, else the
+    // first with a client area. Off: the first visible one, as before.
+    static PICK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*PICK.get_or_init(|| std::env::var_os("VICTORY_TITLE_WINDOW").is_some_and(|v| v == "1")) {
+        return found.first().map(|c| HWND(c.hwnd as *mut _));
+    }
+    let picked = pick_title_window(&found);
+    if !found.iter().any(|c| c.hooked) {
+        tracing::info!(
+            windows = found.len(),
+            "no window of the title's among ours: presenting to the first with a client area, if any"
+        );
+    }
+    picked.map(|hwnd| HWND(hwnd as *mut _))
+}
+
+#[cfg(test)]
+mod title_window_tests {
+    use super::{Candidate, pick_title_window};
+
+    fn window(hwnd: usize, hooked: bool, sized: bool) -> Candidate {
+        Candidate { hwnd, hooked, sized }
+    }
+
+    /// A pseudoconsole's 0x0 window above the title's in z-order.
+    #[test]
+    fn the_titles_window_wins_over_a_pseudo_console_above_it() {
+        let found = [window(1, false, false), window(2, true, true)];
+        assert_eq!(pick_title_window(&found), Some(2));
+    }
+
+    #[test]
+    fn the_titles_window_counts_even_while_its_client_area_is_empty() {
+        let found = [window(1, false, true), window(2, true, false)];
+        assert_eq!(pick_title_window(&found), Some(2));
+    }
+
+    #[test]
+    fn without_one_of_the_titles_the_first_with_a_client_area() {
+        let found = [window(1, false, false), window(2, false, true), window(3, false, true)];
+        assert_eq!(pick_title_window(&found), Some(2));
+    }
+
+    #[test]
+    fn a_pseudo_console_alone_is_no_window_to_present_to() {
+        assert_eq!(pick_title_window(&[window(1, false, false)]), None);
+        assert_eq!(pick_title_window(&[]), None);
+    }
 }
 
 /// `state` without the bits the host texture's flags forbid: the console
@@ -9922,6 +10136,7 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        own.Budget = own.Budget.min(card_budget_cap());
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with

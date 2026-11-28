@@ -151,15 +151,21 @@ rem built-in form against the CURRENT directory, not this file's (measured: the 
 rem then named victory-drae\profile-drae.ps1), so every later path uses this variable.
 if defined DRAE_HERE (set "HERE=%DRAE_HERE%") else set "HERE=%~dp0"
 
-rem --- paths. The game and cache folders come from victory.toml in this tree (git-ignored; copy
-rem victory.example.toml). The exe reads it from the current folder, so this runs the tree it is in.
+rem (Into this tree first, as on master: the exe reads victory.toml from the current folder.)
 cd /d "%HERE%"
-if not defined VICTORY_GAME_DIR if exist victory.toml for /f "usebackq tokens=1,* delims==" %%a in (`findstr /r /b /c:"game_dir *=" victory.toml`) do set "VICTORY_GAME_DIR=%%b"
-if defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=%VICTORY_GAME_DIR:'=%"
-if defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=%VICTORY_GAME_DIR:"=%"
-if defined VICTORY_GAME_DIR for /f "tokens=* delims= " %%g in ("%VICTORY_GAME_DIR%") do set "VICTORY_GAME_DIR=%%g"
+rem --- paths, from victory.toml beside this file ([paths] game_dir and cache_dir), the file
+rem victory.exe reads too (victory.example.toml shows it). They win over the same variables set
+rem in the window, as the paths written here once did.
+set "TOML_GAME="
+set "TOML_CACHE="
+if exist "%HERE%victory.toml" for /f "usebackq eol=# tokens=1,* delims== " %%A in ("%HERE%victory.toml") do (
+  if /i "%%A"=="game_dir" set "TOML_GAME=%%~B"
+  if /i "%%A"=="cache_dir" set "TOML_CACHE=%%~B"
+)
+if defined TOML_GAME set "VICTORY_GAME_DIR=%TOML_GAME:'=%"
+if defined TOML_CACHE set "VICTORY_CACHE_DIR=%TOML_CACHE:'=%"
 if not defined VICTORY_GAME_DIR (
-  echo No game folder: copy victory.example.toml to victory.toml here and set game_dir, or set VICTORY_GAME_DIR. 1>&2
+  echo No game folder: set [paths] game_dir in %HERE%victory.toml ^(copy victory.example.toml^) 1>&2
   exit /b 2
 )
 if not defined VICTORY_LOG set "VICTORY_LOG=info"
@@ -210,6 +216,36 @@ set "A_NOUPSCALER="
 set "A_UPSCALER="
 set "A_BAR="
 set "A_SLOTSAUTO="
+set "A_VPG_VPPERF="
+set "A_VPG_VPSHADER="
+set "A_VPG_VPFIX="
+set "A_VPG_VPMEM="
+set "A_VP_TEXMAX="
+set "A_VP_TEXBLOCK16="
+set "A_VP_POOLTIGHT="
+set "A_VP_SHAREDPRELUDE="
+set "A_VP_ALIASPIN="
+set "A_VP_TITLEWINDOW="
+set "A_VP_SAVELENIENT="
+set "A_VP_NULLBLOB="
+set "A_VP_ARENABACK="
+set "A_VP_LOWEARLY="
+set "A_VP_UPLOADPOOL="
+set "A_VP_DEPTHCHECK="
+set "A_VP_COMPAREAPART="
+set "A_VP_EMPTYUNMAP="
+set "A_VP_BUDGETSIZED="
+set "A_VP_IDLEPRESSURE="
+set "A_VP_KEEPCHANGES="
+set "A_VP_MAPCONFIRM="
+set "A_VP_SPANFENCE="
+set "A_VP_ROOTCONST="
+set "A_VP_SECTIONSPAST="
+set "A_VP_HELPERPRIO="
+set "A_VP_TWINSOFF="
+set "A_VP_FASTDETILE="
+set "A_VP_ASKEARLY="
+set "A_VP_NODRED="
 :args
 if "%~1"=="" goto argsdone
 if /i "%~1"=="safe"     set "A_SAFE=1"
@@ -243,6 +279,11 @@ if /i "%~1"=="diag"        set "A_DIAG=1"
 if /i "%~1"=="wide"        set "VICTORY_INDIRECT_WIDE=force"
 if /i "%~1"=="trace"       set "A_TRACE=1"
 if /i "%~1"=="novol"       set "A_NOVOL=1"
+if /i "%~1"=="cardall"     set "A_CARDALL=1"
+if /i "%~1"=="fetchcheck"  set "A_FETCHCHECK=1"
+if /i "%~1"=="relaycopy0"  set "A_RELAYCOPY0=1"
+if /i "%~1"=="window0"     set "A_WINDOW0=1"
+if /i "%~1"=="planenow"    set "A_PLANENOW=1"
 if /i "%~1"=="fps60"       set "VICTORY_FRAME_INTERVAL_MS=16.667"
 if /i "%~1"=="dlss"        set "VICTORY_DLSS=1"
 if /i "%~1"=="framegen"    set "VICTORY_FRAMEGEN=1"
@@ -258,10 +299,119 @@ if /i "%~1"=="best"        set "VICTORY_INDIRECT_WIDE=force"
 if /i "%~1"=="best"        set "A_NOVOL=1"
 if /i "%~1"=="best"        set "VICTORY_WC_NO_BACK=1"
 if /i "%~1"=="best"        set "VICTORY_WC_NO_BACK_MIN_KB=1024"
+rem Ports from other forks (viportlive.com list, 28/11), each off unless named; see below.
+if /i "%~1"=="aliaspin" set "A_VP_ALIASPIN=1"
+if /i "%~1"=="titlewindow" set "A_VP_TITLEWINDOW=1"
+if /i "%~1"=="savelenient" set "A_VP_SAVELENIENT=1"
+if /i "%~1"=="nullblob" set "A_VP_NULLBLOB=1"
+if /i "%~1"=="arenaback" set "A_VP_ARENABACK=1"
+if /i "%~1"=="lowearly" set "A_VP_LOWEARLY=1"
+if /i "%~1"=="uploadpool" set "A_VP_UPLOADPOOL=1"
+if /i "%~1"=="depthcheck" set "A_VP_DEPTHCHECK=1"
+if /i "%~1"=="compareapart" set "A_VP_COMPAREAPART=1"
+if /i "%~1"=="emptyunmap" set "A_VP_EMPTYUNMAP=1"
+if /i "%~1"=="budgetsized" set "A_VP_BUDGETSIZED=1"
+if /i "%~1"=="idlepressure" set "A_VP_IDLEPRESSURE=1"
+if /i "%~1"=="keepchanges" set "A_VP_KEEPCHANGES=1"
+if /i "%~1"=="mapconfirm" set "A_VP_MAPCONFIRM=1"
+if /i "%~1"=="spanfence" set "A_VP_SPANFENCE=1"
+if /i "%~1"=="rootconst" set "A_VP_ROOTCONST=1"
+if /i "%~1"=="sectionspast" set "A_VP_SECTIONSPAST=1"
+if /i "%~1"=="helperprio" set "A_VP_HELPERPRIO=1"
+if /i "%~1"=="twinsoff" set "A_VP_TWINSOFF=1"
+if /i "%~1"=="fastdetile" set "A_VP_FASTDETILE=1"
+if /i "%~1"=="askearly" set "A_VP_ASKEARLY=1"
+if /i "%~1"=="nodred" set "A_VP_NODRED=1"
+if /i "%~1"=="texmax" set "A_VP_TEXMAX=1"
+if /i "%~1"=="texblock16" set "A_VP_TEXBLOCK16=1"
+if /i "%~1"=="pooltight" set "A_VP_POOLTIGHT=1"
+if /i "%~1"=="sharedprelude" set "A_VP_SHAREDPRELUDE=1"
+if /i "%~1"=="vpmem" set "A_VPG_VPMEM=1"
+if /i "%~1"=="vpmem" set "A_VP_TEXMAX=1"
+if /i "%~1"=="vpmem" set "A_VP_TEXBLOCK16=1"
+if /i "%~1"=="vpmem" set "A_VP_POOLTIGHT=1"
+if /i "%~1"=="vpmem" set "A_VP_SHAREDPRELUDE=1"
+if /i "%~1"=="vpfix" set "A_VPG_VPFIX=1"
+if /i "%~1"=="vpfix" set "A_VP_ALIASPIN=1"
+if /i "%~1"=="vpfix" set "A_VP_TITLEWINDOW=1"
+if /i "%~1"=="vpfix" set "A_VP_SAVELENIENT=1"
+if /i "%~1"=="vpfix" set "A_VP_NULLBLOB=1"
+if /i "%~1"=="vpfix" set "A_VP_ARENABACK=1"
+if /i "%~1"=="vpfix" set "A_VP_UPLOADPOOL=1"
+if /i "%~1"=="vpfix" set "A_VP_DEPTHCHECK=1"
+if /i "%~1"=="vpfix" set "A_VP_COMPAREAPART=1"
+if /i "%~1"=="vpfix" set "A_VP_EMPTYUNMAP=1"
+if /i "%~1"=="vpfix" set "A_VP_IDLEPRESSURE=1"
+if /i "%~1"=="vpfix" set "A_VP_KEEPCHANGES=1"
+if /i "%~1"=="vpfix" set "A_VP_MAPCONFIRM=1"
+if /i "%~1"=="vpfix" set "A_VP_SPANFENCE=1"
+if /i "%~1"=="vpshader" set "A_VPG_VPSHADER=1"
+if /i "%~1"=="vpshader" set "A_VP_ROOTCONST=1"
+if /i "%~1"=="vpshader" set "A_VP_SECTIONSPAST=1"
+if /i "%~1"=="vpperf" set "A_VPG_VPPERF=1"
+if /i "%~1"=="vpperf" set "A_VP_HELPERPRIO=1"
+if /i "%~1"=="vpperf" set "A_VP_TWINSOFF=1"
+if /i "%~1"=="vpperf" set "A_VP_FASTDETILE=1"
+if /i "%~1"=="vpperf" set "A_VP_ASKEARLY=1"
+if /i "%~1"=="vpperf" set "A_VP_NODRED=1"
+for %%N in (1 2 3 4 5 6 8) do if /i "%~1"=="pool%%N" set "VICTORY_WIDE_THREADS=%%N"
 shift
 goto args
 :argsdone
 if defined A_BATCH1 set "VICTORY_INDIRECT_BATCH=1"
+rem "window0": VICTORY_INDIRECT_WINDOW=0, each indirect record clamped as it is reached instead of
+rem windows that guess the next records (draw.rs windows()). A/B for the foliage flicker (28/11).
+if defined A_WINDOW0 set "VICTORY_INDIRECT_WINDOW=0"
+rem "planenow": VICTORY_PLANE_NOW=1, a depth plane written through its colour twin is given to the
+rem plane before the next draw or dispatch, not only when the list closes (host.rs twin_planes_now):
+rem the title's tile classes then read this frame's classes, not the last. No fps cost measured
+rem (28/11); it did not stop the foliage flicker.
+if defined A_PLANENOW set "VICTORY_PLANE_NOW=1"
+if defined VICTORY_WC_NO_BACK if not defined VICTORY_WC_NO_BACK_MIN_KB set "VICTORY_WC_NO_BACK_MIN_KB=1024"
+
+rem --- ports from other forks (28/11, branch port/viportlive), every one off unless asked for.
+rem Each sets one VICTORY_* switch and adds its name to the log. Groups, for A/B runs:
+rem   vpfix     the fixes: aliaspin titlewindow savelenient nullblob arenaback uploadpool
+rem             depthcheck compareapart emptyunmap idlepressure keepchanges mapconfirm spanfence
+rem   vpshader  rootconst sectionspast - they change translations, so they are part of the shader
+rem             cache key: the first run with them translates anew (or warm with the same switch set)
+rem   vpperf    helperprio twinsoff fastdetile askearly nodred
+rem   vpmem     less card and PC memory (28/11, second round): texmax (VICTORY_TEXTURE_MAX=auto: host
+rem             copies of compressed textures without their largest levels - 1024 px, then 512 and 256 as
+rem             the card fills; costs some sharpness), texblock16 (16 MiB texture blocks, not 64),
+rem             pooltight (textures take the fullest block they fit), sharedprelude (preludes record into
+rem             their list's allocator: about 1.3 GB less commit upstream)
+rem Not in a group: lowearly (3.2 GB of low address space reserved early; upstream with the builder,
+rem so try it with rt) and budgetsized (only cards with a budget of 12 GiB or less, and the
+rem VICTORY_CARD_BUFFERS_MB set above still wins for buffers; on this 16 GB card it does nothing).
+rem nodred leaves out VICTORY_D3D12_DRED=light (VIctory-lap measured 17.3-17.5 fps against 16.0-16.5
+rem with breadcrumbs off and askearly together); a device removal then says less.
+if defined A_VP_ALIASPIN set "VICTORY_ALIAS_PIN=1"
+if defined A_VP_TITLEWINDOW set "VICTORY_TITLE_WINDOW=1"
+if defined A_VP_SAVELENIENT set "VICTORY_SAVE_LENIENT=1"
+if defined A_VP_NULLBLOB set "VICTORY_NULL_EMPTY_BLOB=1"
+if defined A_VP_ARENABACK set "VICTORY_ARENA_BACKOFF=1"
+if defined A_VP_LOWEARLY set "VICTORY_LOW_EARLY_MB=3200"
+if defined A_VP_UPLOADPOOL set "VICTORY_UPLOAD_POOL=1"
+if defined A_VP_DEPTHCHECK set "VICTORY_AMBIENT_DEPTH_CHECK=1"
+if defined A_VP_COMPAREAPART set "VICTORY_COMPARE_APART=1"
+if defined A_VP_EMPTYUNMAP set "VICTORY_EMPTY_UNMAP_KEEP=1"
+if defined A_VP_BUDGETSIZED set "VICTORY_CARD_BUDGET_SIZED=1"
+if defined A_VP_IDLEPRESSURE set "VICTORY_IDLE_PRESSURE=1"
+if defined A_VP_KEEPCHANGES set "VICTORY_KEEP_TEXTURE_CHANGES=1"
+if defined A_VP_MAPCONFIRM set "VICTORY_MAPPING_CONFIRM=1"
+if defined A_VP_SPANFENCE set "VICTORY_SPAN_FENCE=1"
+if defined A_VP_ROOTCONST set "VICTORY_ROOT_CONST_TERMS=1"
+if defined A_VP_SECTIONSPAST set "VICTORY_SECTIONS_PAST=1"
+if defined A_VP_HELPERPRIO set "VICTORY_HELPER_PRIORITY=1"
+if defined A_VP_TWINSOFF set "VICTORY_FILLER_TWINS_OFF=1"
+if defined A_VP_FASTDETILE set "VICTORY_FAST_DETILE=1"
+if defined A_VP_ASKEARLY set "VICTORY_ASK_EARLY=2"
+if defined A_VP_NODRED set "VICTORY_D3D12_DRED="
+if defined A_VP_TEXMAX set "VICTORY_TEXTURE_MAX=auto"
+if defined A_VP_TEXBLOCK16 set "VICTORY_TEXTURE_BLOCK_MB=16"
+if defined A_VP_POOLTIGHT set "VICTORY_POOL_TIGHT=1"
+if defined A_VP_SHAREDPRELUDE set "VICTORY_SHARED_PRELUDE=1"
 
 rem --- the F1 menu (port/nvidia-streamline builds): what it saved, in drae-settings.txt beside
 rem this file, goes over the arguments ("RESET ALL" in the menu deletes the file). An empty value
@@ -283,7 +433,6 @@ rem DLSS without frame generation: our swap chain is made Streamline's proxy all
 rem never sees a present ("presentCommon() was not observed", 27/11) and keeps what it retired.
 if defined VICTORY_DLSS if not defined VICTORY_FRAMEGEN if not defined VICTORY_STREAMLINE_PRESENT set "VICTORY_STREAMLINE_PRESENT=1"
 rem Skipping big copy-backs without the 1 MiB floor turned cutscenes near black (leonida-pr).
-if defined VICTORY_WC_NO_BACK if not defined VICTORY_WC_NO_BACK_MIN_KB set "VICTORY_WC_NO_BACK_MIN_KB=1024"
 
 rem --- the faster ways, unless "safe"
 if defined A_SAFE (
@@ -358,6 +507,14 @@ if not defined A_LOWRAM (
   set "VICTORY_CARD_ALL=1"
   set "VICTORY_FETCH_CHECK=1"
 )
+rem A/B switches for the foliage flicker (28/11). "lowram cardall" puts back only VICTORY_CARD_ALL,
+rem "lowram fetchcheck" only VICTORY_FETCH_CHECK. "relaycopy0": VICTORY_RELAY_COPY=0, fetches back
+rem in order on the drawing queue instead of on the copy queue beside later submissions (where a
+rem fetch can catch a piece half written: host	orn.rs). None of them, nor lowram, bar, batch1,
+rem window0, safe or VICTORY_LATE_WAIT=1, stopped the flicker: it moves with timing, not with them.
+if defined A_CARDALL set "VICTORY_CARD_ALL=1"
+if defined A_FETCHCHECK set "VICTORY_FETCH_CHECK=1"
+if defined A_RELAYCOPY0 set "VICTORY_RELAY_COPY=0"
 
 rem play-highram.ps1 MEANS to set VICTORY_THIN=0: its comment says that with THIN=1 on
 rem NVIDIA's capped descriptor pool about 500 tables a frame were refused and about 300
@@ -405,6 +562,41 @@ if defined A_TRACE if not defined VICTORY_SHADER_TRACE set "VICTORY_SHADER_TRACE
 if defined A_TRACE set "TAG=%TAG%-trace"
 if defined A_NOVOL set "VICTORY_SKIP_PIPELINES=5dc3b25986622949,6f225b641c5b0708,a10179ab7eda0dc3"
 if defined A_NOVOL set "TAG=%TAG%-novol"
+if defined A_CARDALL set "TAG=%TAG%-cardall"
+if defined A_FETCHCHECK set "TAG=%TAG%-fetchcheck"
+if defined A_RELAYCOPY0 set "TAG=%TAG%-relaycopy0"
+if defined A_WINDOW0 set "TAG=%TAG%-window0"
+if defined A_PLANENOW set "TAG=%TAG%-planenow"
+if defined A_VP_ALIASPIN if not defined A_VPG_VPFIX set "TAG=%TAG%-aliaspin"
+if defined A_VP_TITLEWINDOW if not defined A_VPG_VPFIX set "TAG=%TAG%-titlewindow"
+if defined A_VP_SAVELENIENT if not defined A_VPG_VPFIX set "TAG=%TAG%-savelenient"
+if defined A_VP_NULLBLOB if not defined A_VPG_VPFIX set "TAG=%TAG%-nullblob"
+if defined A_VP_ARENABACK if not defined A_VPG_VPFIX set "TAG=%TAG%-arenaback"
+if defined A_VP_LOWEARLY set "TAG=%TAG%-lowearly"
+if defined A_VP_UPLOADPOOL if not defined A_VPG_VPFIX set "TAG=%TAG%-uploadpool"
+if defined A_VP_DEPTHCHECK if not defined A_VPG_VPFIX set "TAG=%TAG%-depthcheck"
+if defined A_VP_COMPAREAPART if not defined A_VPG_VPFIX set "TAG=%TAG%-compareapart"
+if defined A_VP_EMPTYUNMAP if not defined A_VPG_VPFIX set "TAG=%TAG%-emptyunmap"
+if defined A_VP_BUDGETSIZED set "TAG=%TAG%-budgetsized"
+if defined A_VP_IDLEPRESSURE if not defined A_VPG_VPFIX set "TAG=%TAG%-idlepressure"
+if defined A_VP_KEEPCHANGES if not defined A_VPG_VPFIX set "TAG=%TAG%-keepchanges"
+if defined A_VP_MAPCONFIRM if not defined A_VPG_VPFIX set "TAG=%TAG%-mapconfirm"
+if defined A_VP_SPANFENCE if not defined A_VPG_VPFIX set "TAG=%TAG%-spanfence"
+if defined A_VPG_VPFIX set "TAG=%TAG%-vpfix"
+if defined A_VP_ROOTCONST if not defined A_VPG_VPSHADER set "TAG=%TAG%-rootconst"
+if defined A_VP_SECTIONSPAST if not defined A_VPG_VPSHADER set "TAG=%TAG%-sectionspast"
+if defined A_VPG_VPSHADER set "TAG=%TAG%-vpshader"
+if defined A_VP_HELPERPRIO if not defined A_VPG_VPPERF set "TAG=%TAG%-helperprio"
+if defined A_VP_TWINSOFF if not defined A_VPG_VPPERF set "TAG=%TAG%-twinsoff"
+if defined A_VP_FASTDETILE if not defined A_VPG_VPPERF set "TAG=%TAG%-fastdetile"
+if defined A_VP_ASKEARLY if not defined A_VPG_VPPERF set "TAG=%TAG%-askearly"
+if defined A_VP_NODRED if not defined A_VPG_VPPERF set "TAG=%TAG%-nodred"
+if defined A_VPG_VPPERF set "TAG=%TAG%-vpperf"
+if defined A_VP_TEXMAX if not defined A_VPG_VPMEM set "TAG=%TAG%-texmax"
+if defined A_VP_TEXBLOCK16 if not defined A_VPG_VPMEM set "TAG=%TAG%-texblock16"
+if defined A_VP_POOLTIGHT if not defined A_VPG_VPMEM set "TAG=%TAG%-pooltight"
+if defined A_VP_SHAREDPRELUDE if not defined A_VPG_VPMEM set "TAG=%TAG%-sharedprelude"
+if defined A_VPG_VPMEM set "TAG=%TAG%-vpmem"
 if defined VICTORY_INDIRECT_WIDE set "TAG=%TAG%-wide"
 if defined VICTORY_FRAME_INTERVAL_MS set "TAG=%TAG%-fps60"
 if defined VICTORY_DLSS set "TAG=%TAG%-dlss"

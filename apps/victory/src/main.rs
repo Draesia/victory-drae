@@ -3,6 +3,9 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(windows)]
+#[allow(non_upper_case_globals)]
+mod agility;
 mod census;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -186,6 +189,10 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // Before anything else can take the address space it needs (only with
+    // VICTORY_UPLOAD_POOL=1).
+    #[cfg(windows)]
+    victory_hle::reserve_upload_space();
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
